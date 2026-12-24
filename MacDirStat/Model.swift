@@ -2,21 +2,21 @@ import SwiftUI
 import AppKit
 
 func sizeText(_ value: Int64, detailed: Bool = false) -> String {
-    let units = ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
+    let units = appEnglish ? ["B", "KB", "MB", "GB", "TB", "PB"] : ["Б", "КБ", "МБ", "ГБ", "ТБ", "ПБ"]
     var n = Double(value)
     var i = 0
     while n >= 1000 && i < units.count - 1 { n /= 1000; i += 1 }
-    let formatted = n.formatted(.number.precision(.fractionLength(0...(detailed ? 3 : (n >= 100 ? 0 : 1)))).locale(Locale(identifier: "ru_RU")))
+    let formatted = n.formatted(.number.precision(.fractionLength(0...(detailed ? 3 : (n >= 100 ? 0 : 1)))).locale(Locale(identifier: appEnglish ? "en_US" : "ru_RU")))
     return "\(formatted) \(units[i])"
 }
 
 func shareText(_ bytes: Int64, of total: Int64) -> String {
     let value = total > 0 ? Double(bytes) * 100 / Double(total) : 0
-    if value > 0 && value < 0.1 { return "<0,1%" }
-    return value.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: "ru_RU"))) + "%"
+    if value > 0 && value < 0.1 { return L("<0,1%", "<0.1%") }
+    return value.formatted(.number.precision(.fractionLength(0...1)).locale(Locale(identifier: appEnglish ? "en_US" : "ru_RU"))) + "%"
 }
 
-enum WorkspaceSection: String, Hashable { case overview, applications, history }
+enum WorkspaceSection: String, Hashable { case overview, map, largest, applications, duplicates, cleanup, developers, history, preferences }
 
 struct Level: Identifiable {
     let id = UUID()
@@ -31,7 +31,7 @@ struct Level: Identifiable {
         let visible = entries.prefix(71)
         let remaining = bytes - visible.reduce(0) { $0 + $1.bytes }
         if remaining <= 0 { return Array(visible) }
-        return Array(visible) + [Entry(file: "Остальные (\(entries.count - 71))", bytes: remaining)]
+        return Array(visible) + [Entry(file: L("Остальные", "Others") + " (\(entries.count - 71))", bytes: remaining)]
     }
 
     init(_ folder: Entry, url: URL, title: String) {
@@ -76,9 +76,10 @@ final class Model: ObservableObject {
     @Published var disks: [URL] = []
     @Published var result: ScanResult?
     @Published var stack: [Level] = []
-    @Published var progress: ScanProgress?
+    @Published var progress: ScanProgress? {
+        didSet { if progress == nil && !changes.isEmpty { Task { applyChangesIfIdle() } } }
+    }
     @Published var previewVisible = false
-    @Published var completed: ScanResult?
     @Published var selected: Entry?
     @Published var hover: Entry?
     @Published var error: String?
@@ -91,31 +92,93 @@ final class Model: ObservableObject {
 
     private let archive: ScanArchive?
     @Published private(set) var maps: [MapInfo]
+    @Published private(set) var snapshots: [MapInfo]
     @Published private(set) var loadingMap = false
+    @Published private(set) var refreshing = false
     @Published var saveWarning: String?
     @Published var section: WorkspaceSection = .overview
+    private var changes = Set<URL>()
+    private var rejectedSnapshots = Set<UUID>()
+
+    // Remember paths, not whole trees, once a snapshot is evicted from memory.
+    private struct Position: Equatable {
+        let folder: URL
+        let absolute: Bool
+        let selection: URL?
+    }
+    private var positions: [String: Position] = [:]
+    private var previewOrigin: (wanted: Position, displayed: Position)?
+
+    private var position: Position? {
+        guard let level else { return nil }
+        return Position(folder: level.url, absolute: level.absolute, selection: selected.map(level.path))
+    }
 
     init(archive: ScanArchive? = nil) {
         self.archive = archive
-        self.maps = archive?.index() ?? []
+        let index = archive?.index() ?? []
+        self.snapshots = index
+        self.maps = Self.current(index)
+    }
+
+    private static func current(_ versions: [MapInfo]) -> [MapInfo] {
+        var seen = Set<String>()
+        return versions.filter { seen.insert($0.id).inserted }
     }
 
     func flush() { archive?.flush() }
 
     private func persist(_ snapshot: RecentScan) {
-        let info = MapInfo(snapshot, key: maps.first { $0.id == snapshot.id }?.key ?? UUID())
-        maps.removeAll { $0.id == info.id }
-        maps.insert(info, at: 0)
-        archive?.save(info, result: snapshot.result) { [weak self] failure in
+        let info = MapInfo(snapshot, key: UUID())
+        // Keep five completed snapshots per location. A partial cloud scan
+        // has its own slot; it never replaces the last complete scan.
+        let previous = snapshots.filter { $0.id == info.id }
+        let keep = archive == nil ? 0 : (info.partial ? 5 : 4)
+        let old = previous.filter(\.partial) + Array(previous.filter { !$0.partial }.dropFirst(keep))
+        let keys = Set(old.map(\.key))
+        snapshots.removeAll { keys.contains($0.key) }
+        snapshots.insert(info, at: 0)
+        maps = Self.current(snapshots)
+        archive?.save(info, result: snapshot.result, pruning: old) { [weak self] failure in
             guard let failure else { return }
-            Task { @MainActor in self?.saveWarning = "Карта доступна только в памяти. " + failure }
+            Task { @MainActor in
+                guard let self else { return }
+                self.rejectedSnapshots.insert(info.key)
+                // The archive prunes older files only after a successful write.
+                // Match that guarantee in memory, even with a cloud pass in flight.
+                if self.maps.contains(where: { $0.key == info.key }) {
+                    self.recent.removeAll { $0.id == info.id }
+                }
+                self.snapshots.removeAll { $0.key == info.key }
+                let existing = Set(self.snapshots.map(\.key))
+                for prior in old where !existing.contains(prior.key) && !self.rejectedSnapshots.contains(prior.key) {
+                    self.snapshots.append(prior)
+                }
+                self.snapshots.sort { $0.time > $1.time }
+                self.maps = Self.current(self.snapshots)
+                self.saveWarning = L("Не удалось сохранить карту. В истории остались предыдущие снимки. ",
+                                     "Couldn’t save the map. History still shows your previous snapshots. ") + failure
+            }
         }
     }
 
-    func openMap(_ info: MapInfo, target: URL? = nil) {
+    func version(_ info: MapInfo) async throws -> ScanResult {
+        if maps.first(where: { $0.id == info.id })?.key == info.key,
+           let cached = recent.first(where: { $0.id == info.id }) { return cached.result }
+        guard let archive else { throw CocoaError(.fileNoSuchFile) }
+        return try await archive.readSnapshot(info)
+    }
+
+    func openLargest(_ info: MapInfo) {
+        openMap(info, showLargest: true)
+    }
+
+    func openMap(_ info: MapInfo, target: URL? = nil, showLargest: Bool = false) {
+        guard maps.contains(where: { $0.key == info.key }) else { return }
         if let saved = recent.first(where: { $0.id == info.id }) {
             resume(saved)
             if let target { navigate(to: target, file: nil) }
+            if showLargest { largest(true) }
             return
         }
         guard let archive else { return }
@@ -127,32 +190,57 @@ final class Model: ObservableObject {
             Task { @MainActor in
                 guard let self, self.request == token else { return }
                 self.loadingMap = false
+                guard self.maps.contains(where: { $0.key == info.key }) else {
+                    if let fresh = self.maps.first(where: { $0.id == info.id }) {
+                        self.openMap(fresh, target: target, showLargest: showLargest)
+                    }
+                    return
+                }
                 switch response {
                 case .failure:
-                    self.error = "Не удалось прочитать карту. Запусти новое сканирование через круглую стрелку."
+                    self.error = L("Не удалось прочитать карту. Обнови её круглой стрелкой.",
+                                   "Could not read the map. Use the refresh button to scan again.")
                 case .success(let output):
-                    let root = Level(output.root, url: info.url, title: info.title)
-                    self.recent.insert(RecentScan(url: info.url, time: info.time, result: output, stack: [root]), at: 0)
-                    self.resume(self.recent[0])
-                    if let target {
-                        if let route = FileTrail.levels(to: target, from: root) { self.stack = route }
-                        else { self.scan(target) }
+                    let saved = self.snapshot(output, url: info.url, time: info.time, title: info.title)
+                    self.cache(saved)
+                    self.resume(saved)
+                    if let target, let root = saved.stack.first {
+                        if let route = FileTrail.levels(to: target, from: root) {
+                            self.stack = route
+                            self.selected = nil
+                        } else { self.scan(target) }
                     }
+                    if showLargest { self.largest(true) }
                 }
             }
         }
     }
 
     func forgetMap(_ info: MapInfo) {
-        if let snapshot = recent.first(where: { $0.id == info.id }) { forget(snapshot); return }
-        discard(info)
-    }
-
-    private func discard(_ info: MapInfo) {
-        maps.removeAll { $0.id == info.id }
+        if maps.contains(where: { $0.key == info.key }) {
+            if source?.path == info.id {
+                cancel()
+                clearView()
+                homeVisible = true
+            }
+            positions[info.id] = nil
+            recent.removeAll { $0.id == info.id }
+        }
+        snapshots.removeAll { $0.key == info.key }
+        maps = Self.current(snapshots)
+        rejectedSnapshots.insert(info.key)
         archive?.remove(info) { [weak self] failure in
             guard let failure else { return }
-            Task { @MainActor in self?.saveWarning = "Не удалось убрать карту с диска. " + failure }
+            Task { @MainActor in
+                guard let self else { return }
+                self.rejectedSnapshots.remove(info.key)
+                if !self.snapshots.contains(where: { $0.key == info.key }) {
+                    self.snapshots.append(info)
+                    self.snapshots.sort { $0.time > $1.time }
+                    self.maps = Self.current(self.snapshots)
+                }
+                self.saveWarning = L("Не удалось удалить снимок. ", "Could not remove the snapshot. ") + failure
+            }
         }
     }
 
@@ -162,8 +250,8 @@ final class Model: ObservableObject {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
-        panel.prompt = "Открыть"
-        panel.message = "Выбери папку или диск для анализа"
+        panel.prompt = L("Открыть", "Open")
+        panel.message = L("Выбери папку или диск для анализа", "Choose a folder or volume to scan")
         if panel.runModal() == .OK, let url = panel.url { openOrScan(url) }
     }
 
@@ -174,12 +262,14 @@ final class Model: ObservableObject {
         worker = nil
         progress = nil
         previewVisible = false
+        previewOrigin = nil
         source = stack.first?.url
     }
 
     private func rememberPosition() {
-        guard let root = stack.first, let result,
-              let index = recent.firstIndex(where: { $0.id == root.url.path }),
+        guard let root = stack.first, let position, let result else { return }
+        positions[root.url.path] = position
+        guard let index = recent.firstIndex(where: { $0.id == root.url.path }),
               recent[index].result.root === result.root else { return }
         var snapshot = recent[index]
         snapshot.stack = stack
@@ -187,11 +277,101 @@ final class Model: ObservableObject {
         recent[index] = snapshot
     }
 
-    private func record(_ output: ScanResult, url: URL) {
-        let root = Level(output.root, url: url, title: FileManager.default.displayName(atPath: url.path))
-        recent.removeAll { $0.id == url.path }
-        recent.insert(RecentScan(url: url, time: Date(), result: output, stack: [root]), at: 0)
-        persist(recent[0])
+    // Rebuild real directory levels from path components against the new tree.
+    // If a folder vanished, fall back to the deepest surviving ancestor.
+    private func snapshot(_ output: ScanResult, url: URL, time: Date, title: String) -> RecentScan {
+        let root = Level(output.root, url: url, title: title)
+        var route = [root]
+        var focus: Entry?
+        if let position = positions[url.path] {
+            if position.absolute {
+                route.append(Level(entries: output.largest, url: url, title: L("Крупные файлы", "Largest files"), absolute: true))
+            } else {
+                var cursor = position.folder
+                while cursor.path != url.path && FileTrail.inside(cursor, root: url) {
+                    if let levels = FileTrail.levels(to: cursor, from: root) { route = levels; break }
+                    cursor.deleteLastPathComponent()
+                }
+            }
+            if let target = position.selection, let last = route.last {
+                let name = last.absolute ? target.path : target.lastPathComponent
+                focus = last.entries.first { $0.name == name && last.path($0).path == target.path }
+            }
+        }
+        return RecentScan(url: url, time: time, result: output, stack: route, selected: focus)
+    }
+
+    private func cache(_ saved: RecentScan) {
+        recent.removeAll { $0.id == saved.id }
+        recent.insert(saved, at: 0)
+        guard archive != nil else { return }
+        let limit = recent.prefix(2).reduce(0) { $0 + $1.result.root.count } > 500_000 ? 1 : 2
+        if recent.count > limit {
+            let removed = Array(recent.dropFirst(limit))
+            recent.removeLast(removed.count)
+            // Release large object graphs on a utility queue.
+            DispatchQueue.global(qos: .utility).async { withExtendedLifetime(removed) {} }
+        }
+    }
+
+    @discardableResult
+    private func record(_ output: ScanResult, url: URL, cacheInMemory: Bool = true) -> RecentScan {
+        if stack.first?.url.path == url.path { rememberPosition() }
+        // A cloud selection may be absent from the local preview. Restore it
+        // on completion only if the user hasn't navigated to another item.
+        if previewVisible, let origin = previewOrigin, position == origin.displayed {
+            positions[url.path] = origin.wanted
+        }
+        let saved = snapshot(output, url: url, time: Date(), title: FileManager.default.displayName(atPath: url.path))
+        if cacheInMemory { cache(saved) }
+        else { recent.removeAll { $0.id == url.path } }
+        persist(saved)
+        return saved
+    }
+
+    private func display(_ saved: RecentScan) {
+        source = saved.url
+        stack = saved.stack
+        result = saved.result
+        selected = saved.selected
+        hover = nil
+    }
+
+    /// Enqueue only paths known to have reached Trash, never unchecked items.
+    func refreshChangedPaths(_ urls: [URL]) {
+        changes.formUnion(urls.filter(\.isFileURL).map(\.standardizedFileURL))
+        applyChangesIfIdle()
+    }
+
+    private func applyChangesIfIdle() {
+        guard !refreshing, progress == nil, !changes.isEmpty else { return }
+        refreshing = true
+        Task {
+            defer { refreshing = false }
+            while progress == nil && !changes.isEmpty {
+                let urls = Array(changes)
+                changes.removeAll()
+                let targets = maps.filter { info in
+                    urls.contains { FileTrail.inside($0, root: info.url) || FileTrail.inside(info.url, root: $0) }
+                }
+                for info in targets {
+                    if progress != nil { changes.formUnion(urls); return }
+                    do {
+                        let previous = try await version(info)
+                        let replacement = await Task.detached(priority: .utility) {
+                            previous.removing(urls, under: info.url)
+                        }.value
+                        guard let replacement, maps.contains(where: { $0.key == info.key }) else { continue }
+                        if progress != nil { changes.formUnion(urls); return }
+                        let active = source?.path == info.id && !homeVisible
+                        let saved = record(replacement, url: info.url, cacheInMemory: active || archive == nil)
+                        if active { display(saved) }
+                    } catch {
+                        saveWarning = L("Не удалось обновить сохранённую карту. ", "Could not update the saved map. ") + info.title
+                    }
+                }
+            }
+        }
     }
 
     func home() {
@@ -207,7 +387,6 @@ final class Model: ObservableObject {
 
     private func clearView() {
         result = nil
-        completed = nil
         stack = []
         hover = nil
         selected = nil
@@ -215,12 +394,7 @@ final class Model: ObservableObject {
     }
 
     func forget(_ snapshot: RecentScan) {
-        if homeVisible && source?.path == snapshot.id {
-            cancel()
-            clearView()
-        }
-        recent.removeAll { $0.id == snapshot.id }
-        if let info = maps.first(where: { $0.id == snapshot.id }) { discard(info) }
+        if let info = maps.first(where: { $0.id == snapshot.id }) { forgetMap(info) }
     }
 
     func resume(_ snapshot: RecentScan) {
@@ -231,23 +405,21 @@ final class Model: ObservableObject {
             return
         }
         cancel()
-        source = saved.url
-        stack = saved.stack
-        result = saved.result
-        selected = saved.selected
-        completed = nil
-        hover = nil
+        cache(saved)
+        display(saved)
         homeVisible = false
     }
 
     func openOrScan(_ input: URL) {
         let url = input.standardizedFileURL.resolvingSymlinksInPath()
         if let saved = recent.first(where: { $0.id == url.path }) {
+            let showLargest = homeVisible && section == .largest
             resume(saved)
+            if showLargest { largest(true) }
             return
         }
         if let saved = maps.first(where: { $0.id == url.path }) {
-            openMap(saved)
+            openMap(saved, showLargest: homeVisible && section == .largest)
             return
         }
         // A selected subfolder can already be present in a larger scan.
@@ -265,19 +437,6 @@ final class Model: ObservableObject {
         scan(url)
     }
 
-    private func display(_ output: ScanResult, url: URL) {
-        result = output
-        completed = nil
-        stack = [Level(output.root, url: url, title: FileManager.default.displayName(atPath: url.path))]
-        selected = nil
-        hover = nil
-    }
-
-    func showComplete() {
-        guard let completed, let source else { return }
-        display(completed, url: source)
-    }
-
     func scan(_ input: URL) {
         rememberPosition()
         cancel()
@@ -285,6 +444,7 @@ final class Model: ObservableObject {
         let url = input.standardizedFileURL.resolvingSymlinksInPath()
         source = url
         let token = request
+        let showLargest = homeVisible && section == .largest
         progress = ScanProgress(folder: url.path)
         let update: @Sendable (ScanProgress) -> Void = { [weak self] value in
             Task { @MainActor in
@@ -296,27 +456,31 @@ final class Model: ObservableObject {
         let preview: @Sendable (ScanResult) -> Void = { [weak self] partial in
             Task { @MainActor in
                 guard let self, self.request == token, self.progress != nil else { return }
-                self.record(partial, url: url)
-                self.display(partial, url: url)
+                let saved = self.record(partial, url: url)
+                self.display(saved)
+                if showLargest { self.largest(true) }
+                if let wanted = self.positions[url.path], let displayed = self.position {
+                    self.previewOrigin = (wanted, displayed)
+                }
                 self.homeVisible = false
                 self.previewVisible = true
             }
         }
+        let excludeCloud = UserDefaults.standard.bool(forKey: "excludeCloud")
         let task = Task.detached(priority: .userInitiated) {
-            try DiskScanner(preview: preview, report: update).scan(url)
+            try DiskScanner(excludeCloud: excludeCloud, preview: preview, report: update).scan(url)
         }
         worker = task
         Task {
             do {
                 let output = try await task.value
                 guard request == token else { return }
-                record(output, url: url)
+                let saved = record(output, url: url)
                 if previewVisible && homeVisible {
                     clearView()
-                } else if previewVisible && (stack.count > 1 || selected != nil) {
-                    completed = output
                 } else {
-                    display(output, url: url)
+                    display(saved)
+                    if showLargest && !previewVisible { largest(true) }
                     homeVisible = false
                 }
             } catch {
@@ -326,6 +490,7 @@ final class Model: ObservableObject {
             }
             progress = nil
             previewVisible = false
+            previewOrigin = nil
             worker = nil
         }
     }
@@ -341,7 +506,7 @@ final class Model: ObservableObject {
         guard let result, let source else { return }
         jump(0)
         if on {
-            stack.append(Level(entries: result.largest, url: source, title: "Крупные файлы", absolute: true))
+            stack.append(Level(entries: result.largest, url: source, title: L("Крупные файлы", "Largest files"), absolute: true))
         }
     }
 
@@ -351,7 +516,7 @@ final class Model: ObservableObject {
         selected = nil
         if group {
             stack.append(Level(entries: Array(level.entries.dropFirst(71)), url: level.url,
-                               title: "Остальные", absolute: level.absolute))
+                               title: L("Остальные", "Others"), absolute: level.absolute))
         } else if item.children != nil {
             stack.append(Level(item, url: level.path(item), title: item.name))
         } else {

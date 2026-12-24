@@ -1,0 +1,56 @@
+name: MacDirStat · Apple Silicon
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macdirstat-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify the Apple Silicon runner and project
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          plutil -lint MacDirStat/Info.plist MacDirStat/*.lproj/InfoPlist.strings MacDirStat.xcodeproj/project.pbxproj
+      - name: Run scanner, safety and UI model checks
+        id: checks
+        run: bash check.sh
+      # Collect build diagnostics even when a test fails. Never upload
+      # the installer unless the whole job has passed.
+      - name: Build Apple Silicon installer
+        id: installer
+        if: ${{ !cancelled() && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
+        run: bash scripts/build-dmg.sh
+      - name: Validate files after a Finder-style copy
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/MacDirStatVolume"
+          mkdir "$mount"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          test "$(readlink "$mount/Applications")" = /Applications
+          test -f "$mount/First Launch.txt"
+          ditto "$mount/MacDirStat.app" "$RUNNER_TEMP/Installed.app"
+          test "$(lipo -archs "$RUNNER_TEMP/Installed.app/Contents/MacOS/MacDirStat")" = arm64
+          codesign --verify --strict "$RUNNER_TEMP/Installed.app"
+      - uses: actions/upload-artifact@v7
+        if: ${{ success() && steps.checks.outcome == 'success' }}
+        with:
+          name: MacDirStat-arm64
+          path: |
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error

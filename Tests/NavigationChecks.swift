@@ -51,7 +51,7 @@ struct NavigationChecks {
         model.navigate(to: trail.folders[4], file: nil)
         precondition(model.stack.count == 2 && model.level?.entries.first === child)
         print("PASS  root, repeated folders, Unicode, escaped characters, scope, largest and grouped paths")
-    
+
         func warning(_ path: String) -> PathWarning? {
             PathWarning.at(URL(fileURLWithPath: path, isDirectory: false))
         }
@@ -120,6 +120,7 @@ struct NavigationChecks {
         try await finishScan()
         precondition(history.recent.count == 2 && history.result?.root.count == 2)
         precondition(history.result?.root !== firstResult)
+        precondition(history.level?.absolute == true && history.selected?.name.hasSuffix("one.txt") == true)
         history.home()
         let renamed = sandbox.appendingPathComponent("Moved")
         try fm.moveItem(at: a, to: renamed)

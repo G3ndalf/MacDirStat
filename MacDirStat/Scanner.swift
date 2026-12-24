@@ -1,6 +1,11 @@
 import Foundation
 import Darwin
 
+struct DiskIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+}
+
 // Keep only the basename in the tree. Storing full paths for millions of files
 // costs considerably more memory. Children are sorted once, off the main thread.
 final class Entry: Identifiable, Sendable {
@@ -8,15 +13,21 @@ final class Entry: Identifiable, Sendable {
     let bytes: Int64
     let children: [Entry]?
     let count: Int
+    let modified: Date?
+    let diskIdentity: DiskIdentity?
 
-    init(file name: String, bytes: Int64) {
+    init(file name: String, bytes: Int64, modified: Date? = nil, diskIdentity: DiskIdentity? = nil) {
+        self.modified = modified
+        self.diskIdentity = diskIdentity
         self.name = name
         self.bytes = bytes
         children = nil
         count = 1
     }
 
-    init(folder name: String, children: [Entry]) {
+    init(folder name: String, children: [Entry], modified: Date? = nil, diskIdentity: DiskIdentity? = nil) {
+        self.modified = modified
+        self.diskIdentity = diskIdentity
         self.name = name
         self.children = children.sorted(by: Self.larger)
         bytes = children.reduce(0) { $0 + $1.bytes }
@@ -45,13 +56,22 @@ struct ScanResult: Sendable {
     var legacyIssues: [String] = []
     let largest: [Entry]
     let pending: [String]
+    var excludedCloud = false
+    var adjusted = false
 }
 
 struct ScanError: LocalizedError {
     let path: String
     let code: Int32
     var errorDescription: String? {
-        "Не удалось прочитать \(path)\n\(String(cString: strerror(code)))"
+        L("Не удалось прочитать ", "Unable to read ") + path + "\n" + String(cString: strerror(code))
+    }
+}
+
+struct CloudExcludedError: LocalizedError {
+    var errorDescription: String? {
+        L("Облачные папки исключены. Измени настройку перед сканированием этой папки.",
+          "Cloud folders are excluded. Change this setting before scanning this folder.")
     }
 }
 
@@ -71,12 +91,14 @@ final class DiskScanner {
     private var deferred: [(parent: String, name: String)] = []
     private let report: @Sendable (ScanProgress) -> Void
     private let preview: @Sendable (ScanResult) -> Void
+    private let excludeCloud: Bool
     private let useBulk: Bool
     private let capacity = 64 * 1024
     private let buffer: UnsafeMutableRawPointer
 
-    init(useBulk: Bool = true, preview: @escaping @Sendable (ScanResult) -> Void = { _ in },
+    init(useBulk: Bool = true, excludeCloud: Bool = false, preview: @escaping @Sendable (ScanResult) -> Void = { _ in },
          report: @escaping @Sendable (ScanProgress) -> Void = { _ in }) {
+        self.excludeCloud = excludeCloud
         self.report = report
         self.preview = preview
         self.useBulk = useBulk
@@ -103,6 +125,10 @@ final class DiskScanner {
 
     func scan(_ url: URL) throws -> ScanResult {
         let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+        // An explicitly excluded cloud root should not trigger a metadata traversal.
+        progress.inCloud = path.contains("/Library/Mobile Documents/") || path.hasSuffix("/Library/Mobile Documents")
+            || path.contains("/Library/CloudStorage/") || path.hasSuffix("/Library/CloudStorage")
+        if excludeCloud && progress.inCloud { throw CloudExcludedError() }
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw ScanError(path: path, code: errno) }
         var rootInfo = stat()
@@ -116,12 +142,13 @@ final class DiskScanner {
             var data = stat()
             if lstat("/System/Volumes/Data", &data) == 0 { volumes.insert(data.st_dev) }
         }
-        // A directly chosen cloud folder is the target itself, never a deferred child.
-        progress.inCloud = path.contains("/Library/Mobile Documents/") || path.hasSuffix("/Library/Mobile Documents")
-            || path.contains("/Library/CloudStorage/") || path.hasSuffix("/Library/CloudStorage")
         var root = try read(fd, path: path, name: url.lastPathComponent)
         if !deferred.isEmpty {
             let paths = deferred.map { $0.parent + "/" + $0.name }
+            if excludeCloud {
+                return ScanResult(root: root, progress: progress, issues: issues, largest: largest,
+                                  pending: paths, excludedCloud: true)
+            }
             preview(ScanResult(root: root, progress: progress, issues: issues, largest: largest, pending: paths))
             progress.inCloud = true
             for (index, item) in deferred.enumerated() {
@@ -153,7 +180,7 @@ final class DiskScanner {
         } else {
             children.append(entry)
         }
-        return Entry(folder: node.name, children: children)
+        return Entry(folder: node.name, children: children, modified: node.modified, diskIdentity: node.diskIdentity)
     }
 
     private func skip(_ path: @autoclosure () -> String, code: Int32) {
@@ -165,6 +192,12 @@ final class DiskScanner {
         let name: String
         let bytes: Int64? // nil means directory
         let link: Key?
+        var modified: Date? = nil
+        var identity: DiskIdentity? = nil
+    }
+
+    private func date(_ time: timespec) -> Date {
+        Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
     }
 
     private func read(_ fd: Int32, path: String, name: String) throws -> Entry {
@@ -192,9 +225,9 @@ final class DiskScanner {
             if let link = item.link, !links.insert(link).inserted { continue }
             progress.files += 1
             progress.bytes += bytes
-            children.append(Entry(file: item.name, bytes: bytes))
+            children.append(Entry(file: item.name, bytes: bytes, modified: item.modified, diskIdentity: item.identity))
             if bytes > 0 && (largest.count < 100 || bytes > largest.last!.bytes) {
-                let entry = Entry(file: prefix + item.name, bytes: bytes)
+                let entry = Entry(file: prefix + item.name, bytes: bytes, modified: item.modified, diskIdentity: item.identity)
                 let index = largest.firstIndex { Entry.larger(entry, $0) } ?? largest.endIndex
                 largest.insert(entry, at: index)
                 if largest.count > 100 { largest.removeLast() }
@@ -213,18 +246,20 @@ final class DiskScanner {
             }
         }
         try Task.checkCancellation()
-        return Entry(folder: name, children: children)
+        return Entry(folder: name, children: children, modified: date(info.st_mtimespec),
+                     diskIdentity: DiskIdentity(device: info.st_dev, inode: info.st_ino))
     }
 
     // Darwin packs fields in attribute order with 4-byte alignment. With
-    // FSOPT_PACK_INVAL_ATTRS the fixed fields through fileID occupy 52 bytes.
+    // FSOPT_PACK_INVAL_ATTRS the fixed fields through fileID occupy 68 bytes
+    // (including a 16-byte ATTR_CMN_MODTIME before the file identifier).
     // Only regular files have the subsequent link count and allocated size.
     // No counters are committed until the entire directory validates.
     private func bulk(_ fd: Int32, path: String) throws -> [Item]? {
         var attrs = attrlist()
         attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
         attrs.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS) |
-            attrgroup_t(ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID)
+            attrgroup_t(ATTR_CMN_ERROR | ATTR_CMN_NAME | ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID)
         attrs.fileattr = attrgroup_t(ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE)
         var items: [Item] = []
         while true {
@@ -234,10 +269,10 @@ final class DiskScanner {
             if count < 0 { return nil }
             var offset = 0
             for _ in 0..<count {
-                guard offset <= capacity - 52 else { return nil }
+                guard offset <= capacity - 68 else { return nil }
                 let p = buffer.advanced(by: offset)
                 let length = Int(p.loadUnaligned(as: UInt32.self))
-                guard length >= 52, length <= capacity - offset else { return nil }
+                guard length >= 68, length <= capacity - offset else { return nil }
                 offset += length
                 let returned = p.loadUnaligned(fromByteOffset: 4, as: attribute_set_t.self)
                 guard returned.commonattr & attrs.commonattr == attrs.commonattr,
@@ -249,7 +284,7 @@ final class DiskScanner {
                 let ref = p.loadUnaligned(fromByteOffset: 28, as: attrreference_t.self)
                 let start = 28 + Int(ref.attr_dataoffset)
                 let end = start + Int(ref.attr_length)
-                guard start >= 52, end > start + 1, end <= length,
+                guard start >= 68, end > start + 1, end <= length,
                       p.load(fromByteOffset: end - 1, as: UInt8.self) == 0 else { return nil }
                 let name = String(decoding: UnsafeRawBufferPointer(start: p.advanced(by: start),
                                                                    count: end - 1 - start), as: UTF8.self)
@@ -257,11 +292,14 @@ final class DiskScanner {
                 if kind == VDIR.rawValue {
                     items.append(Item(name: name, bytes: nil, link: nil))
                 } else {
-                    guard start >= 64, returned.fileattr & attrs.fileattr == attrs.fileattr else { return nil }
-                    let nlink = p.loadUnaligned(fromByteOffset: 52, as: UInt32.self)
-                    let bytes = p.loadUnaligned(fromByteOffset: 56, as: Int64.self)
-                    let key = nlink > 1 ? Key(volume: volume, inode: p.loadUnaligned(fromByteOffset: 44, as: ino_t.self)) : nil
-                    items.append(Item(name: name, bytes: max(bytes, 0), link: key))
+                    guard start >= 80, returned.fileattr & attrs.fileattr == attrs.fileattr else { return nil }
+                    let nlink = p.loadUnaligned(fromByteOffset: 68, as: UInt32.self)
+                    let bytes = p.loadUnaligned(fromByteOffset: 72, as: Int64.self)
+                    let inode = p.loadUnaligned(fromByteOffset: 60, as: ino_t.self)
+                    let key = nlink > 1 ? Key(volume: volume, inode: inode) : nil
+                    items.append(Item(name: name, bytes: max(bytes, 0), link: key,
+                                      modified: date(p.loadUnaligned(fromByteOffset: 44, as: timespec.self)),
+                                      identity: DiskIdentity(device: volume, inode: inode)))
                 }
             }
         }
@@ -305,7 +343,9 @@ final class DiskScanner {
                 items.append(Item(name: filename, bytes: nil, link: nil))
             case S_IFREG:
                 let link = info.st_nlink > 1 ? Key(volume: info.st_dev, inode: info.st_ino) : nil
-                items.append(Item(name: filename, bytes: max(0, Int64(info.st_blocks) * 512), link: link))
+                items.append(Item(name: filename, bytes: max(0, Int64(info.st_blocks) * 512), link: link,
+                                  modified: date(info.st_mtimespec),
+                                  identity: DiskIdentity(device: info.st_dev, inode: info.st_ino)))
             default: continue
             }
         }

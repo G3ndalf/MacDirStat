@@ -6,9 +6,9 @@ enum RemovalStage: Equatable, Sendable {
 
     var title: String {
         switch self {
-        case .checking: return "Проверяю приложение и выбранные файлы…"
-        case .package: return "Жду подтверждения переноса от macOS…"
-        case .data(let name): return "Переношу в Корзину · " + name
+        case .checking: return L("Проверяю приложение и выбранные файлы…", "Checking the app and selected files…")
+        case .package: return L("Жду подтверждения переноса от macOS…", "Waiting for macOS to confirm the move…")
+        case .data(let name): return L("Переношу в Корзину · ", "Moving to Trash · ") + name
         }
     }
 }
@@ -41,11 +41,11 @@ enum RemovalIssue: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
-        case .running: return "Приложение ещё работает. Сохрани изменения и закрой его через ⌘Q."
-        case .cancelled: return "Перенос отменён. Выбранные данные остались на месте."
-        case .unverified: return "Не удалось подтвердить перенос приложения. Проверь его в Finder и обнови список. Выбранные данные не затронуты."
+        case .running: return L("Приложение ещё работает. Сохрани изменения и закрой его через ⌘Q.", "The app is running. Save your work and quit it with ⌘Q.")
+        case .cancelled: return L("Перенос отменён. Выбранные данные остались на месте.", "Move cancelled. The selected data is unchanged.")
+        case .unverified: return L("Не удалось подтвердить перенос приложения. Проверь его в Finder и обнови список. Выбранные данные не затронуты.", "Couldn’t verify the move. Check Finder and refresh the list. Your other files haven’t been touched.")
         case .denied(let detail):
-            return "macOS не разрешила перенос. Проверь MacDirStat в разделе «Конфиденциальность и безопасность» → «Управление приложениями». Можно также открыть приложение в Finder и нажать ⌘⌫. \(detail)"
+            return L("macOS не разрешила перенос. Проверь MacDirStat в разделе «Конфиденциальность и безопасность» → «Управление приложениями». Можно также открыть приложение в Finder и нажать ⌘⌫. \(detail)", "macOS denied the move. Check MacDirStat under Privacy & Security → App Management. You can also select the app in Finder and press ⌘⌫. \(detail)")
         case .other(let text): return text
         }
     }

@@ -1,0 +1,5 @@
+"NSDesktopFolderUsageDescription" = "Count the space used by files on your Desktop.";
+"NSDocumentsFolderUsageDescription" = "Measure the size of files in Documents.";
+"NSDownloadsFolderUsageDescription" = "Measure the size of files in Downloads.";
+"NSRemovableVolumesUsageDescription" = "Analyze the external drive you selected.";
+"NSNetworkVolumesUsageDescription" = "Analyze the network drive you selected.";

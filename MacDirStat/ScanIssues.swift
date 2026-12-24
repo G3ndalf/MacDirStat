@@ -9,11 +9,11 @@ struct ScanIssues: Codable, Sendable {
 
         var title: String {
             switch self {
-            case .home: return "Моя домашняя папка"
-            case .other: return "Другие расположения"
-            case .failures: return "Другие ошибки чтения"
-            case .system: return "Система и общая библиотека"
-            case .templates: return "Шаблоны macOS"
+            case .home: return L("Моя домашняя папка", "Home folder")
+            case .other: return L("Другие расположения", "Other locations")
+            case .failures: return L("Другие ошибки чтения", "Other read errors")
+            case .system: return L("Система и общая библиотека", "System and shared Library")
+            case .templates: return L("Шаблоны macOS", "macOS templates")
             }
         }
 
@@ -55,8 +55,8 @@ struct ScanIssues: Codable, Sendable {
         if areas[area, default: Bucket()].count <= 50 {
             let reason: String
             switch code {
-            case EACCES: reason = "Недостаточно прав пользователя (EACCES)"
-            case EPERM: reason = "macOS запретила операцию (EPERM)"
+            case EACCES: reason = L("Недостаточно прав пользователя (EACCES)", "Insufficient permissions (EACCES)")
+            case EPERM: reason = L("macOS запретила операцию (EPERM)", "Operation not permitted by macOS (EPERM)")
             default: reason = String(cString: strerror(code)) + " (\(code))"
             }
             areas[area, default: Bucket()].examples.append(path + " — " + reason)

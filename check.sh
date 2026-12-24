@@ -1,10 +1,49 @@
-#!/bin/sh
-set -eu
+#!/bin/bash
+set -euo pipefail
 cd "$(dirname "$0")"
+if [[ "$(uname -m)" != arm64 ]]; then
+  echo "Checks require a native Apple Silicon shell." >&2
+  exit 1
+fi
 mkdir -p build
-swiftc -module-cache-path "$PWD/build/ModuleCache" MacDirStat/Scanner.swift MacDirStat/ScanIssues.swift MacDirStat/Treemap.swift Tests/Checks.swift -o build/check
-build/check
-swiftc -module-cache-path "$PWD/build/ModuleCache" MacDirStat/Scanner.swift MacDirStat/ScanIssues.swift MacDirStat/Model.swift MacDirStat/ScanArchive.swift MacDirStat/DiskAccess.swift MacDirStat/FileTrail.swift MacDirStat/PathWarning.swift Tests/NavigationChecks.swift -o build/navigation-check
-build/navigation-check
-swiftc -module-cache-path "$PWD/build/ModuleCache" MacDirStat/Scanner.swift MacDirStat/ScanIssues.swift MacDirStat/Model.swift MacDirStat/ScanArchive.swift MacDirStat/FileTrail.swift MacDirStat/PathWarning.swift MacDirStat/AppCatalog.swift MacDirStat/Removal.swift MacDirStat/ApplicationsView.swift Tests/ReleaseChecks.swift -o build/release-check
-build/release-check
+work=$(mktemp -d "$PWD/build/checks.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+sources=()
+for file in MacDirStat/*.swift; do
+  [[ "$file" == MacDirStat/MacDirStatApp.swift ]] || sources+=("$file")
+done
+# Compile once, run each suite in a separate process. A failing assertion
+# cannot prevent the remaining checks from reporting their own results.
+suite="$work/AllChecks.swift"
+echo 'import Foundation
+@main struct AllChecks {
+    @MainActor static func main() async throws {
+        setbuf(stdout, nil)
+        switch CommandLine.arguments[1] {' > "$suite"
+for file in Tests/*Checks.swift; do
+  name=$(basename "$file" .swift)
+  sed 's/^@main[[:space:]]*$//' "$file" > "$work/$name.swift"
+  printf 'case "%s": try await %s.main()\n' "$name" "$name" >> "$suite"
+done
+echo 'default: fatalError("Unknown suite") } } }' >> "$suite"
+xcrun swiftc -D MACDIRSTAT_CHECKS -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
+  -module-cache-path "$PWD/build/ModuleCache" "${sources[@]}" "$work"/*.swift -o "$work/check"
+failed=0
+for file in Tests/*Checks.swift; do
+  name=$(basename "$file" .swift)
+  echo "Running $name"
+  if "$work/check" "$name" -interfaceLanguage ru -excludeCloud NO; then
+    echo "PASS $name"
+  else
+    echo "FAIL $name" >&2
+    failed=1
+  fi
+done
+echo "Running LayoutChecks (English)"
+if "$work/check" LayoutChecks -interfaceLanguage en -excludeCloud NO; then
+  echo "PASS LayoutChecks (English)"
+else
+  echo "FAIL LayoutChecks (English)" >&2
+  failed=1
+fi
+exit "$failed"

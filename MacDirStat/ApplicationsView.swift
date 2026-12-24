@@ -16,6 +16,10 @@ final class ApplicationsModel: ObservableObject {
     @Published var minimized = false
     @Published var problem: RemovalIssue?
     @Published private(set) var running = false
+    var onMoved: (([URL]) -> Void)?
+    @Published private(set) var skipRemaining = false
+    private(set) var startedAt = Date()
+    func stopRemaining() { if removing { skipRemaining = true } }
     var removing: Bool { stage != nil }
     private var reminder: Task<Void, Never>?
     private var reviewJob: Task<RemovalPlan, Error>?
@@ -51,11 +55,11 @@ final class ApplicationsModel: ObservableObject {
         guard !removing else { return }
         stop()
         let current = token
-        status = "Поиск приложений…"
+        status = L("Поиск приложений…", "Finding applications…")
         let report: @Sendable (Int, Int) -> Void = { [weak self] index, count in
             Task { @MainActor in
                 guard let self, self.token == current, self.scanJob != nil else { return }
-                self.status = "Подсчёт размеров · \(index) из \(count)"
+                self.status = L("Подсчёт размеров · \(index) из \(count)", "Calculating sizes · \(index) of \(count)")
             }
         }
         let job = Task.detached(priority: .utility) { [catalog] in try catalog.scan(progress: report) }
@@ -75,7 +79,7 @@ final class ApplicationsModel: ObservableObject {
     func review(_ app: InstalledApp) {
         guard status == nil, plan == nil, !removing, !app.protected else { return }
         let current = token
-        status = "Поиск данных · " + app.name
+        status = L("Поиск данных · ", "Looking for data · ") + app.name
         let job = Task.detached { [catalog] in try catalog.plan(app) }
         reviewJob = job
         Task {
@@ -114,7 +118,7 @@ final class ApplicationsModel: ObservableObject {
         guard let app = plan?.app, !removing else { return }
         guard let instance = SystemTrash.instance(app) else { updateRunning(); return }
         if !instance.terminate() {
-            problem = .other("Не удалось запросить выход. Сохрани проекты и закрой «\(app.name)» через ⌘Q.")
+            problem = .other(L("Не удалось запросить выход. Сохрани проекты и закрой «\(app.name)» через ⌘Q.", "Couldn’t quit the app. Save your projects and quit \(app.name) with ⌘Q."))
         }
         updateRunning()
     }
@@ -135,13 +139,16 @@ final class ApplicationsModel: ObservableObject {
         let ids = checked
         problem = nil
         notice = nil
+        startedAt = Date()
+        skipRemaining = false
         showProgress(.checking)
         Task {
             let result = await Task.detached(priority: .userInitiated) { [self, catalog, recycle] in
                 try await catalog.remove(value, selected: ids,
                     running: { await SystemTrash.running(value.app) },
                     progress: { await self.showProgress($0) },
-                    recycle: { try await recycle($0) })
+                    recycle: { try await recycle($0) },
+                    stopRequested: { await self.skipRemaining })
             }.result
             showProgress(nil)
             switch result {
@@ -153,10 +160,14 @@ final class ApplicationsModel: ObservableObject {
                 plan = nil
                 minimized = false
                 list.removeAll { $0.id == value.app.id }
+                let moved = value.items.filter { item in
+                    ids.contains(item.id) && !left.contains { $0 == item.id || $0.hasPrefix(item.id + " — ") }
+                }
+                onMoved?([value.app.url] + moved.map(\.url))
                 if left.isEmpty {
-                    notice = "«\(value.app.name)» и выбранные данные перемещены в Корзину. Чтобы обновить карту диска, нажми ⌘R на карте."
+                    notice = L("«\(value.app.name)» и выбранные данные перемещены в Корзину.", "\(value.app.name) and the selected files were moved to the Trash.")
                 } else {
-                    notice = "Приложение перемещено в Корзину. Остались на диске\n" + left.joined(separator: "\n")
+                    notice = L("Приложение перемещено в Корзину. Остались на диске\n", "The app was moved to the Trash. The following items remain\n") + left.joined(separator: "\n")
                 }
             }
         }
@@ -166,43 +177,64 @@ final class ApplicationsModel: ObservableObject {
 struct ApplicationsView: View {
     @ObservedObject var apps: ApplicationsModel
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Приложения").font(.largeTitle.bold())
+    private var scanHeader: some View {
+        let busy = apps.status != nil
+        let title = apps.removing ? L("Подробнее", "Details") : busy ? L("Остановить", "Stop") : L("Обновить", "Refresh")
+        let symbol = apps.removing ? "info.circle" : busy ? "stop.fill" : "arrow.clockwise"
+        return HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(L("Приложения", "Applications")).font(.largeTitle.bold())
+                HStack {
                     if let stage = apps.stage, let app = apps.plan?.app {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text(app.name + " · " + stage.title).lineLimit(1).truncationMode(.middle)
-                        }
+                        ProgressView().controlSize(.small)
+                        Text(app.name + " · " + stage.title)
                     } else if let status = apps.status {
-                        HStack { ProgressView().controlSize(.small); Text(status) }
+                        ProgressView().controlSize(.small)
+                        Text(status)
                     } else {
-                        Text("Найдено: \(apps.list.count)   ·   \(sizeText(apps.list.reduce(0) { $0 + $1.bytes })) на диске")
+                        let amount = sizeText(apps.list.reduce(0) { $0 + $1.bytes })
+                        Text(L("Найдено: \(apps.list.count)   ·   \(amount) на диске",
+                               "\(apps.list.count) apps   ·   \(amount) on disk"))
                             .foregroundStyle(.secondary)
                     }
                 }
-                Spacer()
-                if apps.removing {
-                    Button("Подробнее") { apps.minimized = false }
-                } else if apps.status != nil {
-                    Button("Остановить") { apps.stop() }
-                } else {
-                    Button("Обновить", systemImage: "arrow.clockwise") { apps.scan() }
-                }
-            }.padding(.horizontal, 26).padding(.top, 24)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(height: 20, alignment: .leading)
+            }
+            Spacer(minLength: 0)
+            Button {
+                if apps.removing { apps.minimized = false }
+                else if busy { apps.stop() }
+                else { apps.scan() }
+            } label: {
+                Label(title, systemImage: symbol).lineLimit(1).frame(width: 108, height: 18)
+            }.fixedSize()
+            #if MACDIRSTAT_CHECKS
+            .background(LayoutProbe(name: busy ? "appsStop" : "appsAction"))
+            #endif
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 26).padding(.top, 24)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            scanHeader
             HStack(spacing: 16) {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Название или идентификатор", text: $apps.query).textFieldStyle(.plain)
-                    if !apps.query.isEmpty {
-                        Button { apps.query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
-                    }
+                    TextField(L("Название или идентификатор", "App name or bundle identifier"), text: $apps.query).textFieldStyle(.plain)
+                    Button { apps.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).disabled(apps.query.isEmpty)
+                        .opacity(apps.query.isEmpty ? 0 : 1).accessibilityHidden(apps.query.isEmpty)
+                        .accessibilityLabel(L("Очистить поиск", "Clear search"))
                 }.padding(9).background(.quaternary.opacity(0.55), in: Capsule())
-                Picker("Сортировка", selection: $apps.bySize) {
-                    Text("Размер").tag(true)
-                    Text("Имя").tag(false)
+                #if MACDIRSTAT_CHECKS
+                .background(LayoutProbe(name: "appsSearch"))
+                #endif
+                Picker(L("Сортировка", "Sort by"), selection: $apps.bySize) {
+                    Text(L("Размер", "Size")).tag(true)
+                    Text(L("Имя", "Name")).tag(false)
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 156)
             }.padding(.horizontal, 26).padding(.vertical, 16)
             if let message = apps.notice {
@@ -212,38 +244,41 @@ struct ApplicationsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }.frame(maxHeight: 76).scrollBounceBehavior(.basedOnSize)
                     Spacer()
-                    Button("Закрыть", systemImage: "xmark") { apps.notice = nil }.labelStyle(.iconOnly)
+                    Button(L("Закрыть", "Close"), systemImage: "xmark") { apps.notice = nil }.labelStyle(.iconOnly)
                 }.padding(12).background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 24)
             }
-            if apps.filtered.isEmpty {
-                ContentUnavailableView(apps.status != nil ? "Проверяю папки программ" : "Нет приложений для показа",
-                                       systemImage: "square.grid.2x2", description: Text(apps.status == nil ? "Измени запрос или обнови список." : "Размер каждого пакета считается по занятому месту."))
-            } else {
-                List(apps.filtered) { app in
-                    HStack(spacing: 14) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.id)).resizable().frame(width: 40,height: 40)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(app.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                                Text(app.version).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            ZStack {
+                if apps.filtered.isEmpty {
+                    ContentUnavailableView(apps.status != nil ? L("Проверяю папки программ", "Looking for applications") : L("Нет приложений для показа", "No apps to show"),
+                                           systemImage: "square.grid.2x2", description: Text(apps.status == nil ? L("Измени запрос или обнови список.", "Try another search or refresh the list.") : L("Размер каждого пакета считается по занятому месту.", "Sizes reflect the space each bundle uses on disk.")))
+                } else {
+                    List(apps.filtered) { app in
+                        HStack(spacing: 14) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: app.id)).resizable().frame(width: 40,height: 40)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(app.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                                    Text(app.version).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Text(app.id).font(.callout).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             }
-                            Text(app.id).font(.callout).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(sizeText(app.bytes)).monospacedDigit().fixedSize()
-                        Button("Показать в Finder", systemImage: "magnifyingglass") {
-                            NSWorkspace.shared.activateFileViewerSelecting([app.url])
-                        }.labelStyle(.iconOnly).buttonStyle(.borderless)
-                        if app.protected {
-                            Label("Защищено", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).frame(width: 104)
-                        } else {
-                            Button("Удалить…") { apps.review(app) }.buttonStyle(.bordered)
-                                .disabled(apps.status != nil || apps.removing).frame(width: 104)
-                        }
-                    }.padding(.vertical, 5).help(app.id)
-                }.listStyle(.inset).scrollContentBackground(.hidden)
-            }
+                            Spacer()
+                            Text(sizeText(app.bytes)).monospacedDigit().fixedSize()
+                            Button(L("Показать в Finder", "Show in Finder"), systemImage: "magnifyingglass") {
+                                NSWorkspace.shared.activateFileViewerSelecting([app.url])
+                            }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                            if app.protected {
+                                Label(L("Защищено", "Protected"), systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).frame(width: 104)
+                            } else {
+                                Button(L("Удалить…", "Remove…")) { apps.review(app) }.buttonStyle(.bordered)
+                                    .disabled(apps.status != nil || apps.removing).frame(width: 104)
+                            }
+                        }.padding(.vertical, 5).help(app.id)
+                    }.listStyle(.inset).scrollContentBackground(.hidden)
+                }
+            }.scanContentArea()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { if !apps.didScan && apps.status == nil { apps.scan() } }
         .sheet(isPresented: Binding(get: { apps.plan != nil && !apps.minimized },
                                     set: { if !$0 && !apps.minimized { apps.dismissReview() } })) {
@@ -265,31 +300,40 @@ struct RemovalView: View {
                 HStack {
                     ProgressView().controlSize(.small)
                     Text(stage.title).fontWeight(.medium)
+                    Spacer()
+                    Text(apps.startedAt, style: .timer).monospacedDigit().foregroundStyle(.secondary)
                 }
-                if stage == .package {
+                if apps.skipRemaining {
+                    Text(L("Дождёмся текущего ответа macOS. Остальные файлы не тронем.", "Waiting for the current system operation. Remaining files will be skipped."))
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if stage == .package {
                     Text(apps.slow
-                        ? "Проверь, нет ли запроса в другом окне. Можно свернуть это окно. Повторный перенос заблокирован до ответа macOS."
-                        : "Если появится системный запрос, подтверди перенос или отмени его.")
+                        ? L("Проверь, нет ли запроса в другом окне. Можно свернуть это окно. Повторный перенос заблокирован до ответа macOS.", "Check other windows for a confirmation. You can minimize this window while macOS finishes.")
+                        : L("Если появится системный запрос, подтверди перенос или отмени его.", "If macOS asks for confirmation, approve the move or cancel."))
                         .foregroundStyle(.secondary)
                     if apps.slow {
-                        Button("Проверить в Finder") {
+                        Button(L("Проверить в Finder", "Check in Finder")) {
                             NSWorkspace.shared.activateFileViewerSelecting([plan.app.url])
                         }.buttonStyle(.link)
                     }
                 } else if apps.slow {
-                    Text("Операция ещё идёт. Можно свернуть это окно.").foregroundStyle(.secondary)
+                    Text(L("Операция ещё идёт. Можно свернуть это окно.", "Still working. You can minimize this window.")).foregroundStyle(.secondary)
+                }
+                if apps.slow && !apps.skipRemaining {
+                    Button(L("Остановить после текущей операции", "Stop after current operation")) { apps.stopRemaining() }
+                        .help(L("Уже переданный macOS запрос можно отменить в системном окне.", "Cancel a pending system request in the macOS confirmation window."))
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
         } else if apps.running {
             HStack {
-                Label("Сохрани изменения и закрой приложение. Если открыта другая копия, закрой её тоже.", systemImage: "pause.circle")
+                Label(L("Сохрани изменения и закрой приложение. Если открыта другая копия, закрой её тоже.", "Save your work and quit the app, including any other open copies."), systemImage: "pause.circle")
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if SystemTrash.instance(plan.app) != nil {
-                    Button("Запросить выход") { apps.requestQuit() }
+                    Button(L("Запросить выход", "Request Quit")) { apps.requestQuit() }
                 }
-                Button("Проверить") { apps.updateRunning() }
+                Button(L("Проверить", "Check again")) { apps.updateRunning() }
             }.padding(12).background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
         } else if let issue = apps.problem {
             VStack(alignment: .leading, spacing: 8) {
@@ -301,19 +345,19 @@ struct RemovalView: View {
                 }.frame(maxHeight: 82)
                 HStack {
                     if case .denied = issue {
-                        Button("Управление приложениями…") {
+                        Button(L("Управление приложениями…", "App Management…")) {
                             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles") {
                                 NSWorkspace.shared.open(url)
                             }
                         }
                     }
-                    Button("Показать в Finder") {
+                    Button(L("Показать в Finder", "Show in Finder")) {
                         NSWorkspace.shared.activateFileViewerSelecting([plan.app.url])
                     }
                 }
             }.padding(12).background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
         } else if plan.app.stamp.owner != geteuid() {
-            Label("При переносе macOS может запросить подтверждение администратора.", systemImage: "person.badge.key.fill")
+            Label(L("При переносе macOS может запросить подтверждение администратора.", "macOS may ask for administrator approval."), systemImage: "person.badge.key.fill")
                 .foregroundStyle(.secondary)
         }
     }
@@ -329,7 +373,7 @@ struct RemovalView: View {
                 Spacer()
                 Text(sizeText(plan.app.bytes)).monospacedDigit()
             }
-            Text("В Корзину попадёт весь пакет приложения. Отметь дополнительные данные для удаления. В контейнерах и папках поддержки могут храниться проекты и документы.")
+            Text(L("В Корзину попадёт весь пакет приложения. Отметь дополнительные данные для удаления. В контейнерах и папках поддержки могут храниться проекты и документы.", "The entire app will move to the Trash. Select any other data to remove. Containers and support folders may hold documents or projects."))
                 .fixedSize(horizontal: false, vertical: true)
             feedback
             ScrollView {
@@ -339,12 +383,12 @@ struct RemovalView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if let url = plan.uninstaller {
-                        Button("Показать деинсталлятор в Finder") {
+                        Button(L("Показать деинсталлятор в Finder", "Show Uninstaller in Finder")) {
                             NSWorkspace.shared.activateFileViewerSelecting([url])
                         }
                     }
                     if !plan.reviewOnly.isEmpty {
-                        Text("Возможные общие данные и службы · только просмотр")
+                        Text(L("Возможные общие данные и службы · только просмотр", "Potentially shared data and services · review only"))
                             .font(.headline).fixedSize(horizontal: false, vertical: true)
                         ForEach(plan.reviewOnly, id: \.path) { url in
                             Button {
@@ -355,7 +399,7 @@ struct RemovalView: View {
                         }
                     }
                     if plan.items.isEmpty {
-                        Text("Доступных данных с точным идентификатором программы не найдено.").foregroundStyle(.secondary)
+                        Text(L("Доступных данных с точным идентификатором программы не найдено.", "No accessible data matched the exact bundle identifier.")).foregroundStyle(.secondary)
                     }
                     ForEach(plan.items) { item in
                         Divider()
@@ -371,7 +415,7 @@ struct RemovalView: View {
                             }.toggleStyle(.checkbox)
                             Spacer()
                             Text(sizeText(item.bytes)).fixedSize()
-                            Button("Показать", systemImage: "magnifyingglass") {
+                            Button(L("Показать", "Show"), systemImage: "magnifyingglass") {
                                 NSWorkspace.shared.activateFileViewerSelecting([item.url])
                             }.labelStyle(.iconOnly).buttonStyle(.borderless)
                         }
@@ -379,13 +423,13 @@ struct RemovalView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
             }.background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 14))
                 .disabled(apps.removing)
-            Text("Общие хранилища, службы и системные расширения не удаляются. Место освободится после очистки Корзины.")
+            Text(L("Общие хранилища, службы и системные расширения не удаляются. Место освободится после очистки Корзины.", "Shared data, services and system extensions are excluded. Empty the Trash to reclaim space."))
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button(apps.removing ? "Свернуть" : "Закрыть") { apps.dismissReview() }.keyboardShortcut(.cancelAction)
+                Button(apps.removing ? L("Свернуть", "Minimize") : L("Закрыть", "Close")) { apps.dismissReview() }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if !apps.removing {
-                    Button("В Корзину · " + sizeText(total), role: .destructive) { apps.confirm = true }
+                    Button(L("В Корзину · ", "Move to Trash · ") + sizeText(total), role: .destructive) { apps.confirm = true }
                         .buttonStyle(.borderedProminent).tint(.red).disabled(apps.running)
                 }
             }.controlSize(.large)
@@ -398,14 +442,14 @@ struct RemovalView: View {
             apps.updateRunning()
         }
         .interactiveDismissDisabled(apps.removing)
-        .alert("Переместить «\(plan.app.name)» в Корзину?", isPresented: $apps.confirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Переместить в Корзину", role: .destructive) { apps.trash() }
+        .alert(L("Переместить «\(plan.app.name)» в Корзину?", "Move \(plan.app.name) to the Trash?"), isPresented: $apps.confirm) {
+            Button(L("Отмена", "Cancel"), role: .cancel) {}
+            Button(L("Переместить в Корзину", "Move to Trash"), role: .destructive) { apps.trash() }
         } message: {
             if plan.items.contains(where: { apps.checked.contains($0.id) && !$0.suggested }) {
-                Text("Ты выбрал дополнительные данные. Среди них могут быть проекты и документы. Всего в Корзину попадёт около \(sizeText(total)).")
+                Text(L("Ты выбрал дополнительные данные. Среди них могут быть проекты и документы. Всего в Корзину попадёт около \(sizeText(total)).", "Your selection may include projects or documents. About \(sizeText(total)) will move to the Trash."))
             } else {
-                Text("Пакет приложения и выбранные объекты (\(apps.checked.count)) займут в Корзине около \(sizeText(total)).")
+                Text(L("Пакет приложения и выбранные объекты (\(apps.checked.count)) займут в Корзине около \(sizeText(total)).", "The app and \(apps.checked.count) additional items will take up about \(sizeText(total)) in the Trash."))
             }
         }
     }
