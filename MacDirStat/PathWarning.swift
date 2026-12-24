@@ -6,11 +6,19 @@ enum PathWarning: String {
     case support = "Служебные данные"
     case application = "Приложение"
 
+    var title: String {
+        switch self {
+        case .system: return L(rawValue, "System")
+        case .support: return L(rawValue, "Support data")
+        case .application: return L(rawValue, "Application")
+        }
+    }
+
     var message: String {
         switch self {
-        case .system: return "Системный путь macOS. Не удаляй файлы вручную."
-        case .support: return "Здесь могут храниться настройки и данные приложений. Не удаляй их без проверки."
-        case .application: return "Файлы приложений. Удаление отдельных компонентов может нарушить работу программы."
+        case .system: return L("Системный путь macOS. Не удаляй файлы вручную.", "macOS system path. Avoid deleting files here manually.")
+        case .support: return L("Здесь могут храниться настройки и данные приложений. Не удаляй их без проверки.", "This location may contain app settings or data. Check before deleting.")
+        case .application: return L("Файлы приложений. Удаление отдельных компонентов может нарушить работу программы.", "App files. Removing individual components could break the app.")
         }
     }
 

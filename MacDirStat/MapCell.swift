@@ -46,7 +46,7 @@ struct MapCell: View {
 
     private var folder: Bool { entry.children != nil }
     private var document: Bool { !folder && !isGroup }
-    private var kind: String { isGroup ? "Группа" : (folder ? "Папка" : "Файл") }
+    private var kind: String { isGroup ? L("Группа", "Group") : (folder ? L("Папка", "Folder") : L("Файл", "File")) }
     private var large: Bool { size.width >= 148 && size.height >= 115 }
     private var symbol: String { isGroup ? "square.grid.2x2.fill" : (folder ? "folder.fill" : "doc.fill") }
 

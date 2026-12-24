@@ -1,0 +1,33 @@
+MacDirStat 2.0  ·  macOS 14+  ·  Apple Silicon & Intel
+https://github.com/G3ndalf/MacDirStat
+
+Перетащи MacDirStat.app в «Программы» (Applications). Извлеки образ и запусти
+приложение из «Программ». Сам файл DMG переносить в «Программы» не нужно.
+
+У сборки локальная подпись без Developer ID и нотариального заверения Apple.
+Если macOS не смогла проверить разработчика, сначала убедись в происхождении
+сборки и сверь SHA-256 с релизом. Только если доверяешь ей, после попытки
+запуска открой «Системные настройки» → «Конфиденциальность и безопасность»
+и подтверди запуск MacDirStat. Не отключай защиту macOS. При предупреждении
+о вредоносном ПО или повреждении файла остановись.
+https://support.apple.com/ru-ru/102445
+
+Для выбранной папки полный доступ к диску необязателен. Перед переносом
+в Корзину проверяй пути. Перемещение из синхронизируемой папки может
+повлиять на другие устройства. Корзина не очищается автоматически.
+
+—
+
+Drag MacDirStat.app into Applications, eject the disk image, then open
+MacDirStat from Applications. Keep the DMG itself out of Applications.
+
+This build is ad hoc signed. It has no Developer ID or Apple notarization.
+If macOS cannot verify the developer, check the source and compare SHA-256
+with the release first. Only if you trust the build, after trying to open
+it, go to System Settings → Privacy & Security → Open Anyway for MacDirStat.
+Keep macOS security enabled. Stop if macOS reports malware or a damaged app.
+https://support.apple.com/102445
+
+Full Disk Access is optional for individual folders. Review paths before
+moving anything to the Trash. Changes in synced folders may affect other
+devices. MacDirStat never empties the Trash automatically.

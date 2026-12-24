@@ -20,7 +20,7 @@ struct ReleaseChecks {
         _ = try folder("Source/empty folder")
         func wait(_ model: Model) async throws {
             for _ in 0..<9000 {
-                if model.progress == nil && !model.loadingMap { return }
+                if model.progress == nil && !model.loadingMap && !model.refreshing { return }
                 try await Task.sleep(nanoseconds:1_000_000)
             }
             fatalError("Timed out")
@@ -33,6 +33,11 @@ struct ReleaseChecks {
         try await wait(model)
         model.flush()
         let before = model.result!
+        let fallback = try DiskScanner(useBulk: false).scan(root)
+        precondition(before.root.modified != nil && before.root.diskIdentity != nil)
+        precondition(before.largest.first?.modified != nil && before.largest.first?.diskIdentity != nil)
+        precondition(before.largest.first?.modified == fallback.largest.first?.modified)
+        precondition(before.largest.first?.diskIdentity == fallback.largest.first?.diskIdentity)
         if getuid() != 0 {
             precondition(before.progress.skipped == 1 && before.issues?.denied == 1)
             precondition(before.issues?.samples.first?.contains("blocked") == true)
@@ -48,6 +53,9 @@ struct ReleaseChecks {
         precondition(second.result?.root.count == 2)
         precondition(second.result?.root.bytes == before.root.bytes && second.result?.largest.first?.name == before.largest.first?.name)
         precondition(second.result?.root.children?.first?.children?.first?.name == "test.txt")
+        precondition(second.result?.largest.first?.modified == before.largest.first?.modified)
+        precondition(second.result?.largest.first?.diskIdentity == before.largest.first?.diskIdentity)
+        precondition(second.result?.root.children?.first?.children?.first?.diskIdentity == before.largest.first?.diskIdentity)
         precondition(second.result?.root.children?.count == (getuid() == 0 ? 4 : 3))
         precondition(second.result?.issues?.denied == before.issues?.denied)
         precondition(second.result?.issues?.samples == before.issues?.samples)
@@ -58,30 +66,49 @@ struct ReleaseChecks {
         try await wait(second)
         second.flush()
         let third = Model(archive: archive)
-        precondition(third.maps.count == 1 && third.maps[0].count == 3)
+        precondition(third.maps.count == 1 && third.maps[0].count == 3 && third.snapshots.count == 2)
         third.openOrScan(inside)
         try await wait(third)
         precondition(third.level?.title == "Мои файлы #1" && third.level?.count == 1)
         let maps = temp.appendingPathComponent("Maps")
-        let file = try fm.contentsOfDirectory(at: maps,includingPropertiesForKeys:nil).first!
+        let previous = try await third.version(third.snapshots[1])
+        let current = third.result!
+        let diff = HistoryDiff(name: "Source", before: previous.root, after: current.root)
+        precondition(diff.changes().contains { $0.name == "new" && $0.before == nil })
+        precondition(diff.delta == current.root.bytes - before.root.bytes)
+        let file = maps.appendingPathComponent(third.maps[0].key.uuidString + ".mds")
         let payload = try Data(contentsOf: file)
         // Simulate the original 1.4 header, which stored only the first 50 strings.
         let n = Int(payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian })
         var oldHeader = try JSONSerialization.jsonObject(with: payload.subdata(in: 12..<(12+n))) as! [String:Any]
         oldHeader.removeValue(forKey: "breakdown")
+        oldHeader.removeValue(forKey: "excludedCloud")
+        oldHeader.removeValue(forKey: "adjusted")
         oldHeader["issues"] = ["/usr/sbin/authserver — Permission denied"]
         oldHeader["skipped"] = 101
         let header = try JSONSerialization.data(withJSONObject: oldHeader)
-        var oldMap = Data(payload.prefix(8))
-        withUnsafeBytes(of: UInt32(header.count).littleEndian) { oldMap.append(contentsOf: $0) }
+        var oldMap = Data("MDSMAP01".utf8)
+        func number<T: FixedWidthInteger>(_ x: T) {
+            withUnsafeBytes(of: x.littleEndian) { oldMap.append(contentsOf: $0) }
+        }
+        func encodeLegacy(_ item: Entry) {
+            number(UInt32(item.name.utf8.count))
+            oldMap.append(contentsOf: item.name.utf8)
+            number(item.children.map { ~Int64($0.count) } ?? item.bytes)
+            for child in item.children ?? [] { encodeLegacy(child) }
+        }
+        number(UInt32(header.count))
         oldMap.append(header)
-        oldMap.append(payload.dropFirst(12+n))
+        encodeLegacy(current.root)
+        number(UInt32(current.largest.count))
+        for item in current.largest { encodeLegacy(item) }
         try oldMap.write(to:file, options:.atomic)
         let old = Model(archive: archive)
         old.openMap(old.maps[0])
         try await wait(old)
         precondition(old.result?.issues == nil && old.result?.progress.skipped == 101)
         precondition(old.result?.legacyIssues.count == 1 && old.result?.root.count == 3)
+        precondition(old.result?.largest.first?.modified == nil && old.result?.root.diskIdentity == nil)
         print("PASS  denied folder, archived diagnostics, legacy 1.4 partial report")
         try payload.dropLast(5).write(to:file, options:.atomic)
         let broken = Model(archive: archive)
@@ -90,8 +117,66 @@ struct ReleaseChecks {
         precondition(broken.result == nil && broken.error != nil)
         broken.forgetMap(broken.maps[0])
         broken.flush()
+        precondition(archive.index().count == 1 && broken.maps.first?.count == 2)
+        broken.forgetMap(broken.maps[0])
+        broken.flush()
         precondition(archive.index().isEmpty && fm.fileExists(atPath:root.path))
-        print("PASS  restart without source, Unicode, empty files, largest, nested load, refresh replaces, corrupt data, forget")
+        print("PASS  restart without source, Unicode, metadata, largest, nested load, history comparison, corrupt data, forget")
+
+        let scanRoot = try folder("Versioned")
+        let nested = try folder("Versioned/Nested")
+        let keep = nested.appendingPathComponent("keep")
+        let discard = nested.appendingPathComponent("discard")
+        try Data(repeating: 1, count: 5400).write(to: keep)
+        try Data(repeating: 2, count: 11000).write(to: discard)
+        let versions = Model(archive: archive)
+        for _ in 0..<6 {
+            versions.scan(scanRoot)
+            try await wait(versions)
+        }
+        versions.flush()
+        precondition(versions.snapshots.count == 5 && archive.index().count == 5)
+        versions.navigate(to: nested, file: keep)
+        versions.scan(scanRoot)
+        try await wait(versions)
+        precondition(versions.level?.url.path == nested.path && versions.selected?.name == "keep")
+        try fm.removeItem(at: discard)
+        versions.refreshChangedPaths([discard])
+        try await wait(versions)
+        versions.flush()
+        precondition(versions.level?.url.path == nested.path && versions.selected?.name == "keep")
+        precondition(versions.result?.root.count == 1 && versions.result?.adjusted == true)
+        precondition(versions.result?.largest.map(\.name) == [keep.path])
+        let prior = try await versions.version(versions.snapshots[1])
+        precondition(prior.root.count == 2 && !prior.adjusted)
+        let removed = HistoryDiff(name: "Nested", before: prior.root.children!.first!,
+                                  after: versions.result!.root.children!.first!).changes()
+        precondition(removed.count == 1 && removed[0].name == "discard" && removed[0].delta < 0)
+        for name in ["Other A", "Other B"] {
+            versions.scan(try folder(name))
+            try await wait(versions)
+        }
+        precondition(versions.recent.count == 2 && !versions.recent.contains { $0.id == scanRoot.path })
+        versions.openLargest(versions.maps.first { $0.id == scanRoot.path }!)
+        try await wait(versions)
+        precondition(versions.level?.absolute == true && versions.level?.entries.first?.name == keep.path)
+        precondition(versions.result?.adjusted == true)
+        print("PASS  bounded versions and cache, incremental removal, preserved selection, largest from archive")
+
+        let cloudRoot = try folder("CloudFixture")
+        let cloud = try folder("CloudFixture/Library/Mobile Documents")
+        _ = try folder("CloudFixture/Library/CloudStorage")
+        try Data([1]).write(to: cloud.appendingPathComponent("remote"))
+        try Data([2]).write(to: cloudRoot.appendingPathComponent("local"))
+        let local = try DiskScanner(excludeCloud: true, preview: { _ in fatalError("unexpected preview") }).scan(cloudRoot)
+        precondition(local.excludedCloud && local.root.count == 1 && local.pending.count == 2)
+        let complete = try DiskScanner().scan(cloudRoot)
+        precondition(!complete.excludedCloud && complete.root.count == 2 && complete.pending.isEmpty)
+        do {
+            _ = try DiskScanner(excludeCloud: true).scan(cloud)
+            fatalError("direct cloud scan accepted despite exclusion")
+        } catch is CloudExcludedError {}
+        print("PASS  cloud opt-out skips deferred folders and rejects direct scans")
 
         let apps = try folder("Applications")
         let lib = try folder("Library")
@@ -215,10 +300,21 @@ struct ReleaseChecks {
             recycle:fakeRecycle, moveData: { _ in throw CocoaError(.fileWriteNoPermission) })
         precondition(failed.count == 1 && failed.first!.contains(partialCache.path) && fm.fileExists(atPath:partialCache.path))
 
+        let stopped = try fixture("Stopped", "org.example.Stopped")
+        let untouched = try folder("Library/Caches/org.example.Stopped")
+        let stoppedApp = try catalog.scan { _,_ in }.first { $0.id == stopped.path }!
+        let stoppedPlan = try catalog.plan(stoppedApp)
+        let deferredItems = try await catalog.remove(stoppedPlan, selected:[untouched.path], running:{ false },
+            recycle:fakeRecycle, stopRequested: { !fm.fileExists(atPath: stopped.path) },
+            moveData: { _ in fatalError("moved companion after stop request") })
+        precondition(deferredItems == [untouched.path] && fm.fileExists(atPath: untouched.path))
+        precondition(!fm.fileExists(atPath: stopped.path) && fm.fileExists(atPath: fakeTrash.appendingPathComponent("Stopped.app").path))
+        print("PASS  stop requested after moving app, related files retained and reported")
+
         var steps: [RemovalStage] = []
         let leftovers = try await catalog.remove(plan, selected:chosen, running:{ false },
             progress: { steps.append($0) }, recycle:fakeRecycle, moveData: { _ = try fakeRecycle($0) })
-        precondition(steps == [.package,.data("Кеш")])
+        precondition(steps == [.package,.data(L("Кеш", "Cache"))])
         precondition(leftovers.isEmpty && !fm.fileExists(atPath:app.path))
         precondition(fm.fileExists(atPath:pref.path) && fm.fileExists(atPath:root.path))
         precondition(fm.fileExists(atPath:fakeTrash.appendingPathComponent("Scratch.app/Contents/Info.plist").path))

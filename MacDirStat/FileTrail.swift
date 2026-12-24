@@ -86,12 +86,12 @@ struct ItemActions: View {
         let url = level.path(entry)
         let trail = FileTrail(url: url, isFile: entry.children == nil)
         if let warning = PathWarning.at(url) {
-            Label(warning.rawValue + " · Не удаляй без проверки", systemImage: "exclamationmark.shield.fill")
+            Label(warning.title + L(" · Не удаляй без проверки", " · Review before deleting"), systemImage: "exclamationmark.shield.fill")
             Divider()
         }
-        Button("Показать в Finder") { model.reveal(entry) }
-        Button("Скопировать путь") { FileTrail.copy(url) }
-        Menu("Перейти к папке") { FolderChoices(model: model, trail: trail) }
+        Button(L("Показать в Finder", "Show in Finder")) { model.reveal(entry) }
+        Button(L("Скопировать путь", "Copy path")) { FileTrail.copy(url) }
+        Menu(L("Перейти к папке", "Go to folder")) { FolderChoices(model: model, trail: trail) }
     }
 }
 
@@ -103,10 +103,10 @@ struct PathBar: View {
             Menu {
                 FolderChoices(model: model, trail: trail)
             } label: {
-                Label("Все папки пути", systemImage: "list.bullet.indent")
+                Label(L("Все папки пути", "All parent folders"), systemImage: "list.bullet.indent")
             }
             .menuStyle(.borderlessButton).labelStyle(.iconOnly).fixedSize()
-            .help("Все папки пути")
+            .help(L("Все папки пути", "All parent folders"))
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(trail.folders, id: \.path) { folder in
@@ -124,8 +124,8 @@ struct PathBar: View {
             .id(trail.url.path)
             .frame(height: 32)
             Button { FileTrail.copy(trail.url) } label: {
-                Label("Скопировать путь", systemImage: "doc.on.doc")
-            }.labelStyle(.iconOnly).buttonStyle(.borderless).help("Скопировать путь\n" + trail.url.path)
+                Label(L("Скопировать путь", "Copy path"), systemImage: "doc.on.doc")
+            }.labelStyle(.iconOnly).buttonStyle(.borderless).help(L("Скопировать путь\n", "Copy path\n") + trail.url.path)
         }
     }
 
@@ -142,10 +142,10 @@ struct PathBar: View {
             }
         }
         .buttonStyle(.link)
-        .help((inside ? "Перейти в MacDirStat" : "Открыть в Finder") + "\n" + folder.path)
+        .help((inside ? L("Перейти в MacDirStat", "Go to MacDirStat") : L("Открыть в Finder", "Open in Finder")) + "\n" + folder.path)
         .contextMenu {
-            Button("Открыть в Finder") { FileTrail.inFinder(folder) }
-            Button("Скопировать путь") { FileTrail.copy(folder) }
+            Button(L("Открыть в Finder", "Open in Finder")) { FileTrail.inFinder(folder) }
+            Button(L("Скопировать путь", "Copy path")) { FileTrail.copy(folder) }
         }
     }
 }

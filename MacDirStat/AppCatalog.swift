@@ -120,7 +120,7 @@ struct AppCatalog: Sendable {
     private func verify(_ app: InstalledApp) throws {
         guard !app.protected, let now = inspect(app.url), !now.protected,
               now.stamp == app.stamp, now.identifier == app.identifier, now.version == app.version else {
-            throw CatalogFailure("Программа защищена, изменена или уже удалена. Обнови список.")
+            throw CatalogFailure(L("Программа защищена, изменена или уже удалена. Обнови список.", "The app is protected, has changed or is no longer installed. Refresh the list."))
         }
     }
 
@@ -133,16 +133,16 @@ struct AppCatalog: Sendable {
               id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
                                   (97...122).contains($0) || [45,46,95].contains($0) }) else { return [] }
         return [
-            ("Caches/" + id, "Кеш", true),
-            ("Logs/" + id, "Журналы", true),
-            ("Preferences/" + id + ".plist", "Настройки", false),
-            ("Saved Application State/" + id + ".savedState", "Состояние окон", true),
-            ("HTTPStorages/" + id, "Веб-данные", false),
-            ("HTTPStorages/" + id + ".binarycookies", "Сеансы", false),
-            ("WebKit/" + id, "Данные WebKit", false),
-            ("Application Support/" + id, "Данные программы", false),
-            ("Containers/" + id, "Контейнер с возможными документами", false),
-            ("Application Scripts/" + id, "Сценарии", false)
+            ("Caches/" + id, L("Кеш", "Cache"), true),
+            ("Logs/" + id, L("Журналы", "Logs"), true),
+            ("Preferences/" + id + ".plist", L("Настройки", "Preferences"), false),
+            ("Saved Application State/" + id + ".savedState", L("Состояние окон", "Saved window state"), true),
+            ("HTTPStorages/" + id, L("Веб-данные", "Web data"), false),
+            ("HTTPStorages/" + id + ".binarycookies", L("Сеансы", "Sessions"), false),
+            ("WebKit/" + id, L("Данные WebKit", "WebKit data"), false),
+            ("Application Support/" + id, L("Данные программы", "App data"), false),
+            ("Containers/" + id, L("Контейнер с возможными документами", "Container (may include documents)"), false),
+            ("Application Scripts/" + id, L("Сценарии", "Scripts"), false)
         ]
     }
 
@@ -173,15 +173,15 @@ struct AppCatalog: Sendable {
         var items: [Companion] = []
         let uninstaller = findUninstaller(app)
         if uninstaller != nil {
-            notices.append("Найден возможный деинсталлятор. Проверь его в Finder перед ручным удалением.")
+            notices.append(L("Найден возможный деинсталлятор. Проверь его в Finder перед ручным удалением.", "A possible uninstaller was found. Check it in Finder before removing the app manually."))
         }
         if ["Library/SystemExtensions", "Library/LaunchServices", "Library/LaunchDaemons", "Library/LoginItems"].contains(where: {
             FileManager.default.fileExists(atPath: app.url.appendingPathComponent("Contents/" + $0).path)
         }) {
-            notices.append("Есть фоновые или системные компоненты. Для их удаления используй инструкцию разработчика.")
+            notices.append(L("Есть фоновые или системные компоненты. Для их удаления используй инструкцию разработчика.", "This app has background or system components. Follow the developer’s uninstall instructions."))
         }
         if duplicates.count != 1 || duplicates.first?.stamp != app.stamp || candidates(app).isEmpty {
-            notices.append("Связанные данные нельзя однозначно отнести к этой копии. Будет доступно только удаление пакета.")
+            notices.append(L("Связанные данные нельзя однозначно отнести к этой копии. Будет доступно только удаление пакета.", "Other copies may share these files. Only the app bundle can be removed."))
         } else {
             for (relative, name, suggested) in candidates(app) {
                 try Task.checkCancellation()
@@ -190,7 +190,7 @@ struct AppCatalog: Sendable {
                 var bytes: Int64 = 0
                 if stamp.directory {
                     guard let result = try? DiskScanner().scan(url), result.progress.skipped == 0 else {
-                        notices.append("Нет полного доступа к " + url.path)
+                        notices.append(L("Нет полного доступа к ", "Can’t fully access ") + url.path)
                         continue
                     }
                     bytes = result.root.bytes
@@ -224,6 +224,7 @@ struct AppCatalog: Sendable {
                 running: () async -> Bool,
                 progress: (RemovalStage) async -> Void = { _ in },
                 recycle: (URL) async throws -> URL,
+                stopRequested: () async -> Bool = { false },
                 moveData: (URL) throws -> Void = {
                     try FileManager.default.trashItem(at: $0, resultingItemURL: nil)
                 }) async throws -> [String] {
@@ -233,17 +234,18 @@ struct AppCatalog: Sendable {
         let allowed = Set(candidates(app).map { library.appendingPathComponent($0.0, isDirectory: false).path })
         guard chosen.count == selected.count,
               chosen.allSatisfy({ allowed.contains($0.id) && under($0.url, library) && FileStamp($0.url) == $0.stamp })
-        else { throw CatalogFailure("Список файлов изменился. Открой предварительный просмотр заново.") }
+        else { throw CatalogFailure(L("Список файлов изменился. Открой предварительный просмотр заново.", "The file list changed. Reopen the review.")) }
         if !chosen.isEmpty {
             let matches = try bundles().filter { $0.identifier.lowercased() == app.identifier.lowercased() }
             guard matches.count == 1, matches.first?.stamp == app.stamp else {
-                throw CatalogFailure("Обнаружена другая копия программы. Проверь связанные данные заново.")
+                throw CatalogFailure(L("Обнаружена другая копия программы. Проверь связанные данные заново.", "Another copy of the app was found. Review the data again."))
             }
         }
         // Check the current process list after the potentially slow duplicate check.
         guard await !running() else { throw RemovalIssue.running }
         try Task.checkCancellation()
         await progress(.package)
+        guard await !stopRequested() else { throw RemovalIssue.cancelled }
         try verify(app)
         let destination = try await recycle(app.url)
         // A successful submission is not a successful removal. In particular,
@@ -254,14 +256,14 @@ struct AppCatalog: Sendable {
         guard !chosen.isEmpty else { return [] }
         // There may have been a long authorization dialog. Protect data if the
         // program was relaunched, reinstalled or replaced in the meantime.
-        guard await !running(),
+        guard await !stopRequested(), await !running(),
               let remaining = try? bundles(),
               !remaining.contains(where: { $0.identifier.lowercased() == app.identifier.lowercased() })
         else { return chosen.map(\.id) }
         var leftovers: [String] = []
         for item in chosen {
             await progress(.data(item.name))
-            guard FileStamp(item.url) == item.stamp else { leftovers.append(item.id); continue }
+            guard await !stopRequested(), FileStamp(item.url) == item.stamp else { leftovers.append(item.id); continue }
             do { try moveData(item.url) } catch { leftovers.append(item.id + " — " + error.localizedDescription) }
         }
         return leftovers

@@ -1,0 +1,5 @@
+"NSDesktopFolderUsageDescription" = "Для подсчёта размеров файлов на рабочем столе.";
+"NSDocumentsFolderUsageDescription" = "Для подсчёта размеров файлов в Документах.";
+"NSDownloadsFolderUsageDescription" = "Для подсчёта размеров файлов в Загрузках.";
+"NSRemovableVolumesUsageDescription" = "Для анализа выбранного внешнего диска.";
+"NSNetworkVolumesUsageDescription" = "Для анализа выбранного сетевого диска.";

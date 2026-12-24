@@ -1,5 +1,5 @@
 #!/bin/bash
-# Produce a read-only universal installer without mounting a writable image.
+# Produce a read-only universal installer from the verified application.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d "${TMPDIR:-/tmp}/macdirstat.XXXXXX")
@@ -30,8 +30,8 @@ fi
 ln -s /Applications "$stage/Applications"
 cp LICENSE "$stage/License.txt"
 name="MacDirStat-$version.dmg"
-hdiutil makehybrid -o "$work/base.dmg" "$stage" -hfs -hfs-volume-name MacDirStat
-hdiutil convert "$work/base.dmg" -format UDZO -o "$work/$name"
+cp docs/FirstLaunch.txt "$stage/First Launch.txt"
+hdiutil create -srcfolder "$stage" -fs HFS+ -volname MacDirStat -format UDZO "$work/$name"
 hdiutil verify "$work/$name"
 mkdir -p dist
 mv "$work/$name" "dist/$name"
