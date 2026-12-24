@@ -89,7 +89,8 @@ struct CleanupChecks {
         try fm.createSymbolicLink(at:home.appendingPathComponent("Library/Caches/link"), withDestinationURL:doc)
         let cleanup = try CleanupScanner(home:home,now:now,appRoots:[]).scan()
         let smart = Set(cleanup.groups.map(\.category))
-        precondition(smart == [.cache,.telegram,.browsers,.logs,.leftovers,.trash,.installers,.downloads])
+        let wanted: Set<CleanupCategory> = [.cache,.telegram,.browsers,.logs,.leftovers,.trash,.installers,.downloads]
+        precondition(smart == wanted, "Missing categories \(wanted.subtracting(smart)), extra \(smart.subtracting(wanted))")
         let paths = cleanup.groups.flatMap(\.items).map(\.id)
         precondition(!paths.contains(doc.path) && !paths.contains(newFile.path))
         precondition(!paths.contains(where: { $0.hasSuffix("/link") }))

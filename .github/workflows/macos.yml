@@ -29,10 +29,16 @@ jobs:
           xcodebuild -version
           plutil -lint MacDirStat/Info.plist MacDirStat/*.lproj/InfoPlist.strings MacDirStat.xcodeproj/project.pbxproj
       - name: Run scanner, safety and UI model checks
+        id: checks
         run: bash check.sh
+      # Collect build diagnostics even when a test fails. Never upload
+      # the installer unless the whole job has passed.
       - name: Build universal installer
+        id: installer
+        if: ${{ !cancelled() && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
         run: bash scripts/build-dmg.sh
       - name: Validate files after a Finder-style copy
+        if: ${{ !cancelled() && steps.installer.outcome == 'success' }}
         run: |
           set -euo pipefail
           mount="$RUNNER_TEMP/MacDirStatVolume"
@@ -44,6 +50,7 @@ jobs:
           ditto "$mount/MacDirStat.app" "$RUNNER_TEMP/Installed.app"
           codesign --verify --strict --all-architectures "$RUNNER_TEMP/Installed.app"
       - uses: actions/upload-artifact@v7
+        if: ${{ success() && steps.checks.outcome == 'success' }}
         with:
           name: MacDirStat-universal
           path: |

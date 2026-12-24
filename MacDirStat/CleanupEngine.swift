@@ -451,11 +451,20 @@ struct CleanupScanner {
             }
         }
 
-        func children(_ directory: URL) -> [URL] {
+        func children(_ directory: URL, includeVenv: Bool = false) -> [URL] {
             guard CleanupStamp.canonical(directory), CleanupStamp.at(directory)?.directory == true,
                   CleanupStamp.local(directory) else { return [] }
-            do { return try fm.contentsOfDirectory(at:directory, includingPropertiesForKeys:nil, options:.skipsHiddenFiles) }
-            catch { skipped += 1; return [] }
+            do {
+                return try fm.contentsOfDirectory(atPath: directory.path).compactMap { name -> URL? in
+                    let venv = includeVenv && name == ".venv"
+                    guard !name.hasPrefix(".") || venv else { return nil }
+                    let node = directory.appendingPathComponent(name, isDirectory: false)
+                    guard let info = CleanupStamp.at(node) else { return nil }
+                    let child = directory.appendingPathComponent(name, isDirectory: info.directory)
+                    guard venv || (try? child.resourceValues(forKeys: [.isHiddenKey]).isHidden) != true else { return nil }
+                    return child
+                }
+            } catch { skipped += 1; return [] }
         }
 
         // Count allocated blocks without retaining a full map. Nested links and
@@ -505,29 +514,28 @@ struct CleanupScanner {
             guard CleanupStamp.canonical(scope), !scope.pathComponents.contains("Library"),
                   let stamp = CleanupStamp.at(scope), stamp.directory,
                   let properties = try? scope.resourceValues(forKeys: [.isPackageKey,.isUbiquitousItemKey,.volumeIsLocalKey]),
-                  properties.volumeIsLocal == true, properties.isUbiquitousItem != true, properties.isPackage != true,
-                  let projects = fm.enumerator(at:scope, includingPropertiesForKeys:[.isUbiquitousItemKey],
-                    options:.skipsPackageDescendants, errorHandler:{ _, _ in skipped += 1; return true }) else {
-                throw CleanupError.unavailable
-            }
-            for case let folder as URL in projects {
-                try tick(scope)
-                var info = stat()
-                guard lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
-                let name = folder.lastPathComponent
-                guard info.st_dev == stamp.device, info.st_flags & 0x40000000 == 0,
-                      (!name.hasPrefix(".") || name == ".venv"),
-                      !["Library","Applications","CloudStorage","Mobile Documents"].contains(name),
-                      (try? folder.resourceValues(forKeys:[.isUbiquitousItemKey]))?.isUbiquitousItem != true
-                else { projects.skipDescendants(); continue }
-                if name == "node_modules" {
-                    projects.skipDescendants()
-                    let package = folder.deletingLastPathComponent().appendingPathComponent("package.json")
-                    if CleanupStamp.at(package)?.directory == false { try add(folder, .modules) }
-                } else if name == ".venv" || name == "venv" {
-                    projects.skipDescendants()
-                    if CleanupStamp.at(folder.appendingPathComponent("pyvenv.cfg"))?.directory == false {
-                        try add(folder, .virtualenv)
+                  properties.volumeIsLocal == true, properties.isUbiquitousItem != true, properties.isPackage != true
+            else { throw CleanupError.unavailable }
+            var projects = [scope]
+            while let project = projects.popLast() {
+                try Task.checkCancellation()
+                for folder in children(project, includeVenv: true) {
+                    try tick(project)
+                    let name = folder.lastPathComponent
+                    guard let info = CleanupStamp.at(folder), info.directory, info.device == stamp.device,
+                          !["library","applications","cloudstorage","mobile documents"].contains(name.lowercased()),
+                          !FileTrashPolicy.protectedComponent(name),
+                          let flags = try? folder.resourceValues(forKeys: [.isUbiquitousItemKey, .isPackageKey]),
+                          flags.isUbiquitousItem != true, flags.isPackage != true else { continue }
+                    if name == "node_modules" {
+                        let package = project.appendingPathComponent("package.json", isDirectory: false)
+                        if CleanupStamp.at(package)?.directory == false { try add(folder, .modules) }
+                    } else if name == ".venv" || name == "venv" {
+                        if CleanupStamp.at(folder.appendingPathComponent("pyvenv.cfg", isDirectory: false))?.directory == false {
+                            try add(folder, .virtualenv)
+                        }
+                    } else {
+                        projects.append(folder)
                     }
                 }
             }
@@ -575,6 +583,9 @@ struct CleanupScanner {
             try add(at(".Trash"), .trash, reviewOnly:true)
         }
         try Task.checkCancellation()
+        #if MACDIRSTAT_CHECKS
+        print("Cleanup categories", results.keys.map(\.rawValue).sorted(), "skipped", skipped)
+        #endif
         var report = CleanupReport()
         report.skipped = skipped
         report.groups = results.map { pair in
