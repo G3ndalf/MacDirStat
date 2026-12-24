@@ -198,11 +198,6 @@ struct CloudStatus: View {
                 }
                 Spacer()
                 Button(L("Завершить без них", "Finish without them")) { model.cancel() }
-            } else if model.completed != nil {
-                Image(systemName: "checkmark.icloud")
-                Text(L("Сканирование завершено. На карте пока нет облачных папок.", "Scan complete. This view doesn’t yet include cloud data."))
-                Spacer()
-                Button(L("Показать полный результат", "Show full results")) { model.showComplete() }.buttonStyle(.borderedProminent)
             } else if model.result?.excludedCloud == true {
                 Image(systemName: "icloud.slash")
                 Text(L("Облачные папки пропущены по настройке. Изменить это можно в настройках сканирования.",

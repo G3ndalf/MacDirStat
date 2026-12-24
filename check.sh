@@ -22,7 +22,7 @@ for file in Tests/*Checks.swift; do
   printf 'case "%s": try await %s.main()\n' "$name" "$name" >> "$suite"
 done
 echo 'default: fatalError("Unknown suite") } } }' >> "$suite"
-xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+xcrun swiftc -D MACDIRSTAT_CHECKS -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
   -module-cache-path "$PWD/build/ModuleCache" "${sources[@]}" "$work"/*.swift -o "$work/check"
 failed=0
 for file in Tests/*Checks.swift; do

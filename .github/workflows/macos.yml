@@ -13,10 +13,10 @@ concurrency:
 jobs:
   verify:
     # Exercise both native Liquid Glass and pre-26 deployment support.
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'macos-26' }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-26' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Choose an SDK with Liquid Glass support
@@ -43,7 +43,7 @@ jobs:
           test -f "$mount/First Launch.txt"
           ditto "$mount/MacDirStat.app" "$RUNNER_TEMP/Installed.app"
           codesign --verify --strict --all-architectures "$RUNNER_TEMP/Installed.app"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: MacDirStat-universal
           path: |

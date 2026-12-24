@@ -80,7 +80,6 @@ final class Model: ObservableObject {
         didSet { if progress == nil && !changes.isEmpty { Task { applyChangesIfIdle() } } }
     }
     @Published var previewVisible = false
-    @Published var completed: ScanResult?
     @Published var selected: Entry?
     @Published var hover: Entry?
     @Published var error: String?
@@ -335,7 +334,6 @@ final class Model: ObservableObject {
         stack = saved.stack
         result = saved.result
         selected = saved.selected
-        completed = nil
         hover = nil
     }
 
@@ -389,7 +387,6 @@ final class Model: ObservableObject {
 
     private func clearView() {
         result = nil
-        completed = nil
         stack = []
         hover = nil
         selected = nil
@@ -438,15 +435,6 @@ final class Model: ObservableObject {
             FileTrail.inside(url, root: info.url) && !recent.contains(where: { $0.id == info.id })
         }) { openMap(saved, target: url); return }
         scan(url)
-    }
-
-    func showComplete() {
-        guard let completed, let source else { return }
-        rememberPosition()
-        let saved = snapshot(completed, url: source, time: Date(),
-                             title: FileManager.default.displayName(atPath: source.path))
-        cache(saved)
-        display(saved)
     }
 
     func scan(_ input: URL) {

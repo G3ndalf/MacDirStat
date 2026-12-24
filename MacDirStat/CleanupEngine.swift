@@ -251,58 +251,73 @@ struct CleanupDuplicates {
     }
 
     func scan(progress: @Sendable (String) -> Void = { _ in }) throws -> CleanupReport {
-        let keys: Set<URLResourceKey> = [.isPackageKey, .isUbiquitousItemKey, .isDirectoryKey, .isSymbolicLinkKey]
+        let keys: Set<URLResourceKey> = [.isPackageKey, .isUbiquitousItemKey, .isHiddenKey, .volumeIsLocalKey]
         var skipped = 0
         guard CleanupStamp.canonical(root),
               !root.pathComponents.contains("Library"),
               let source = CleanupStamp.at(root), source.directory,
-              let flags = try? root.resourceValues(forKeys: keys.union([.volumeIsLocalKey])),
-              flags.isPackage != true, flags.volumeIsLocal == true, flags.isUbiquitousItem != true,
-              let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: Array(keys),
-                    options: [.skipsHiddenFiles, .skipsPackageDescendants],
-                    errorHandler: { _, _ in skipped += 1; return true }) else { throw CleanupError.unavailable }
+              let flags = try? root.resourceValues(forKeys: keys),
+              flags.isPackage != true, flags.volumeIsLocal == true, flags.isUbiquitousItem != true
+        else { throw CleanupError.unavailable }
 
         var buckets: [Int64:[CleanupItem]] = [:]
         var examined = 0
-        for case let file as URL in files {
+        // Build every path from the validated root. Foundation's recursive
+        // enumerator can return a different spelling of the same volume path.
+        // Never allow such an alias to silently disqualify an entire scan.
+        var folders = [(root, source.inode)]
+        while let (folder, inode) = folders.popLast() {
             try Task.checkCancellation()
-            examined += 1
-            if examined % 512 == 0 { progress(L("Проверено путей", "Paths checked") + " · " + examined.formatted()) }
-            // skipDescendants() must only be sent for directories. It can skip
-            // siblings when called after a rejected regular file or symlink.
-            var statRecord = stat()
-            guard lstat(file.path, &statRecord) == 0 else {
-                if file.hasDirectoryPath { files.skipDescendants() }
+            guard CleanupStamp.canonical(folder), let live = CleanupStamp.at(folder),
+                  live.directory, live.inode == inode, live.device == source.device,
+                  CleanupStamp.local(folder),
+                  let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else {
+                if folder == root { throw CleanupError.unavailable }
                 skipped += 1
                 continue
             }
-            let directory = statRecord.st_mode & S_IFMT == S_IFDIR
-            guard let stamp = CleanupStamp(statRecord), stamp.device == source.device,
-                  let flags = try? file.resourceValues(forKeys: keys),
-                  flags.isSymbolicLink != true, flags.isUbiquitousItem != true else {
-                if directory { files.skipDescendants() }
-                skipped += 1
-                continue
-            }
-            if directory {
-                if ["Library", "Mobile Documents", "CloudStorage", "Applications"].contains(file.lastPathComponent)
-                    || flags.isPackage == true || FileTrashPolicy.protectedComponent(file.lastPathComponent) {
-                    files.skipDescendants()
+            for name in names where !name.hasPrefix(".") {
+                try Task.checkCancellation()
+                examined += 1
+                if examined % 512 == 0 { progress(L("Проверено путей", "Paths checked") + " · " + examined.formatted()) }
+                let candidate = folder.appendingPathComponent(name, isDirectory: false)
+                guard let stamp = CleanupStamp.at(candidate), stamp.device == source.device else {
                     skipped += 1
+                    continue
                 }
-                continue
+                if stamp.directory {
+                    let child = folder.appendingPathComponent(name, isDirectory: true)
+                    guard !["library", "mobile documents", "cloudstorage", "applications"].contains(name.lowercased()),
+                          !FileTrashPolicy.protectedComponent(name),
+                          let flags = try? child.resourceValues(forKeys: keys), flags.isPackage != true,
+                          flags.isUbiquitousItem != true, flags.isHidden != true, flags.volumeIsLocal == true else {
+                        skipped += 1
+                        continue
+                    }
+                    folders.append((child, stamp.inode))
+                    continue
+                }
+                guard stamp.size >= max(1,minimum), stamp.owner == geteuid() else { continue }
+                guard let flags = try? candidate.resourceValues(forKeys: [.isUbiquitousItemKey, .isHiddenKey]),
+                      flags.isHidden != true, flags.isUbiquitousItem != true else { skipped += 1; continue }
+                // Obtain a fresh stamp after querying metadata. openChecked requires
+                // the same identity and metadata immediately before reading bytes.
+                guard let current = CleanupStamp.at(candidate), current.device == stamp.device,
+                      current.inode == stamp.inode, current.size == stamp.size, current.owner == stamp.owner,
+                      !current.directory else { skipped += 1; continue }
+                let item = CleanupItem(url:URL(fileURLWithPath:candidate.path, isDirectory:false),
+                                       stamp:current, bytes:current.allocated, selectable:true)
+                buckets[current.size, default: []].append(item)
             }
-            guard stamp.size >= max(1,minimum), stamp.owner == geteuid() else { continue }
-            // Do not retain Foundation's prefetched metadata for every unique size.
-            let pathOnly = URL(fileURLWithPath:file.path, isDirectory:false)
-            let item = CleanupItem(url:pathOnly, stamp:stamp, bytes:stamp.allocated, selectable:true)
-            buckets[stamp.size, default: []].append(item)
         }
-
+        try Task.checkCancellation()
         var groups: [CleanupGroup] = []
         let matches = buckets.values.filter { $0.count > 1 }
         buckets.removeAll()
         let count = matches.reduce(0) { $0 + $1.count }
+        #if MACDIRSTAT_CHECKS
+        print("Duplicate test enumeration", examined, "entries,", count, "size matches,", skipped, "skipped")
+        #endif
         var done = 0
         var lastUpdate = Date.distantPast
         for sameSize in matches {
@@ -317,7 +332,13 @@ struct CleanupDuplicates {
                     let key = try Self.fingerprint(item)
                     hashes[key, default:[]].append(item)
                 } catch is CancellationError { throw CancellationError() }
-                catch { skipped += 1 }
+                catch {
+                    #if MACDIRSTAT_CHECKS
+                    print("Duplicate test fingerprint failed", item.url.lastPathComponent, error,
+                          "unchanged", CleanupStamp.at(item.url) == item.stamp, "canonical", CleanupStamp.canonical(item.url))
+                    #endif
+                    skipped += 1
+                }
                 done += 1
             }
             for set in hashes.values where set.count > 1 {
