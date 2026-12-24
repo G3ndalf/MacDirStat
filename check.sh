@@ -1,6 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+if [[ "$(uname -m)" != arm64 ]]; then
+  echo "Checks require a native Apple Silicon shell." >&2
+  exit 1
+fi
 mkdir -p build
 work=$(mktemp -d "$PWD/build/checks.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -22,7 +26,7 @@ for file in Tests/*Checks.swift; do
   printf 'case "%s": try await %s.main()\n' "$name" "$name" >> "$suite"
 done
 echo 'default: fatalError("Unknown suite") } } }' >> "$suite"
-xcrun swiftc -D MACDIRSTAT_CHECKS -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+xcrun swiftc -D MACDIRSTAT_CHECKS -swift-version 5 -parse-as-library -target arm64-apple-macosx14.0 \
   -module-cache-path "$PWD/build/ModuleCache" "${sources[@]}" "$work"/*.swift -o "$work/check"
 failed=0
 for file in Tests/*Checks.swift; do

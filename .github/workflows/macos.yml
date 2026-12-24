@@ -1,7 +1,7 @@
-name: MacDirStat macOS
+name: MacDirStat · Apple Silicon
 on:
   push:
-    branches: [main, feature/macdirstat-2]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,20 +12,16 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify:
-    # Exercise both native Liquid Glass and pre-26 deployment support.
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'macos-26' }}
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Choose an SDK with Liquid Glass support
+      - name: Verify the Apple Silicon runner and project
         run: |
           set -euo pipefail
-          if [[ "$(xcodebuild -version | awk 'NR==1 {print int($2)}')" -lt 26 ]]; then
-            export DEVELOPER_DIR="/Applications/Xcode_26.3.app/Contents/Developer"
-            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          fi
+          test "$(uname -m)" = arm64
           xcodebuild -version
           plutil -lint MacDirStat/Info.plist MacDirStat/*.lproj/InfoPlist.strings MacDirStat.xcodeproj/project.pbxproj
       - name: Run scanner, safety and UI model checks
@@ -33,7 +29,7 @@ jobs:
         run: bash check.sh
       # Collect build diagnostics even when a test fails. Never upload
       # the installer unless the whole job has passed.
-      - name: Build universal installer
+      - name: Build Apple Silicon installer
         id: installer
         if: ${{ !cancelled() && (steps.checks.outcome == 'success' || steps.checks.outcome == 'failure') }}
         run: bash scripts/build-dmg.sh
@@ -48,11 +44,12 @@ jobs:
           test "$(readlink "$mount/Applications")" = /Applications
           test -f "$mount/First Launch.txt"
           ditto "$mount/MacDirStat.app" "$RUNNER_TEMP/Installed.app"
-          codesign --verify --strict --all-architectures "$RUNNER_TEMP/Installed.app"
+          test "$(lipo -archs "$RUNNER_TEMP/Installed.app/Contents/MacOS/MacDirStat")" = arm64
+          codesign --verify --strict "$RUNNER_TEMP/Installed.app"
       - uses: actions/upload-artifact@v7
         if: ${{ success() && steps.checks.outcome == 'success' }}
         with:
-          name: MacDirStat-universal
+          name: MacDirStat-arm64
           path: |
             dist/*.dmg
             dist/*.sha256

@@ -1,4 +1,4 @@
-MacDirStat 2.0.1  ·  macOS 14+  ·  Apple Silicon & Intel
+MacDirStat 2.0.1  ·  macOS 14+  ·  Apple Silicon (arm64)
 https://github.com/G3ndalf/MacDirStat
 
 Перетащи MacDirStat.app в «Программы» (Applications). Извлеки образ и запусти
