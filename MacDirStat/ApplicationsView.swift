@@ -177,40 +177,61 @@ final class ApplicationsModel: ObservableObject {
 struct ApplicationsView: View {
     @ObservedObject var apps: ApplicationsModel
 
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(L("Приложения", "Applications")).font(.largeTitle.bold())
+    private var scanHeader: some View {
+        let busy = apps.status != nil
+        let title = apps.removing ? L("Подробнее", "Details") : busy ? L("Остановить", "Stop") : L("Обновить", "Refresh")
+        let symbol = apps.removing ? "info.circle" : busy ? "stop.fill" : "arrow.clockwise"
+        return HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(L("Приложения", "Applications")).font(.largeTitle.bold())
+                HStack {
                     if let stage = apps.stage, let app = apps.plan?.app {
-                        HStack {
-                            ProgressView().controlSize(.small)
-                            Text(app.name + " · " + stage.title).lineLimit(1).truncationMode(.middle)
-                        }
+                        ProgressView().controlSize(.small)
+                        Text(app.name + " · " + stage.title)
                     } else if let status = apps.status {
-                        HStack { ProgressView().controlSize(.small); Text(status) }
+                        ProgressView().controlSize(.small)
+                        Text(status)
                     } else {
-                        Text(L("Найдено: \(apps.list.count)   ·   \(sizeText(apps.list.reduce(0) { $0 + $1.bytes })) на диске", "\(apps.list.count) apps   ·   \(sizeText(apps.list.reduce(0) { $0 + $1.bytes })) on disk"))
+                        let amount = sizeText(apps.list.reduce(0) { $0 + $1.bytes })
+                        Text(L("Найдено: \(apps.list.count)   ·   \(amount) на диске",
+                               "\(apps.list.count) apps   ·   \(amount) on disk"))
                             .foregroundStyle(.secondary)
                     }
                 }
-                Spacer()
-                if apps.removing {
-                    Button(L("Подробнее", "Details")) { apps.minimized = false }
-                } else if apps.status != nil {
-                    Button(L("Остановить", "Stop")) { apps.stop() }
-                } else {
-                    Button(L("Обновить", "Refresh"), systemImage: "arrow.clockwise") { apps.scan() }
-                }
-            }.padding(.horizontal, 26).padding(.top, 24)
+                .lineLimit(1).truncationMode(.middle)
+                .frame(height: 20, alignment: .leading)
+            }
+            Spacer(minLength: 0)
+            Button {
+                if apps.removing { apps.minimized = false }
+                else if busy { apps.stop() }
+                else { apps.scan() }
+            } label: {
+                Label(title, systemImage: symbol).lineLimit(1).frame(width: 108, height: 18)
+            }.fixedSize()
+            #if MACDIRSTAT_CHECKS
+            .background(LayoutProbe(name: busy ? "appsStop" : "appsAction"))
+            #endif
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 26).padding(.top, 24)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            scanHeader
             HStack(spacing: 16) {
                 HStack {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(L("Название или идентификатор", "App name or bundle identifier"), text: $apps.query).textFieldStyle(.plain)
-                    if !apps.query.isEmpty {
-                        Button { apps.query = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
-                    }
+                    Button { apps.query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).disabled(apps.query.isEmpty)
+                        .opacity(apps.query.isEmpty ? 0 : 1).accessibilityHidden(apps.query.isEmpty)
+                        .accessibilityLabel(L("Очистить поиск", "Clear search"))
                 }.padding(9).background(.quaternary.opacity(0.55), in: Capsule())
+                #if MACDIRSTAT_CHECKS
+                .background(LayoutProbe(name: "appsSearch"))
+                #endif
                 Picker(L("Сортировка", "Sort by"), selection: $apps.bySize) {
                     Text(L("Размер", "Size")).tag(true)
                     Text(L("Имя", "Name")).tag(false)
@@ -226,35 +247,38 @@ struct ApplicationsView: View {
                     Button(L("Закрыть", "Close"), systemImage: "xmark") { apps.notice = nil }.labelStyle(.iconOnly)
                 }.padding(12).background(.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 12)).padding(.horizontal, 24)
             }
-            if apps.filtered.isEmpty {
-                ContentUnavailableView(apps.status != nil ? L("Проверяю папки программ", "Looking for applications") : L("Нет приложений для показа", "No apps to show"),
-                                       systemImage: "square.grid.2x2", description: Text(apps.status == nil ? L("Измени запрос или обнови список.", "Try another search or refresh the list.") : L("Размер каждого пакета считается по занятому месту.", "Sizes reflect the space each bundle uses on disk.")))
-            } else {
-                List(apps.filtered) { app in
-                    HStack(spacing: 14) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.id)).resizable().frame(width: 40,height: 40)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(app.name).font(.headline).lineLimit(1).truncationMode(.middle)
-                                Text(app.version).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            ZStack {
+                if apps.filtered.isEmpty {
+                    ContentUnavailableView(apps.status != nil ? L("Проверяю папки программ", "Looking for applications") : L("Нет приложений для показа", "No apps to show"),
+                                           systemImage: "square.grid.2x2", description: Text(apps.status == nil ? L("Измени запрос или обнови список.", "Try another search or refresh the list.") : L("Размер каждого пакета считается по занятому месту.", "Sizes reflect the space each bundle uses on disk.")))
+                } else {
+                    List(apps.filtered) { app in
+                        HStack(spacing: 14) {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: app.id)).resizable().frame(width: 40,height: 40)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(app.name).font(.headline).lineLimit(1).truncationMode(.middle)
+                                    Text(app.version).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Text(app.id).font(.callout).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                             }
-                            Text(app.id).font(.callout).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text(sizeText(app.bytes)).monospacedDigit().fixedSize()
-                        Button(L("Показать в Finder", "Show in Finder"), systemImage: "magnifyingglass") {
-                            NSWorkspace.shared.activateFileViewerSelecting([app.url])
-                        }.labelStyle(.iconOnly).buttonStyle(.borderless)
-                        if app.protected {
-                            Label(L("Защищено", "Protected"), systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).frame(width: 104)
-                        } else {
-                            Button(L("Удалить…", "Remove…")) { apps.review(app) }.buttonStyle(.bordered)
-                                .disabled(apps.status != nil || apps.removing).frame(width: 104)
-                        }
-                    }.padding(.vertical, 5).help(app.id)
-                }.listStyle(.inset).scrollContentBackground(.hidden)
-            }
+                            Spacer()
+                            Text(sizeText(app.bytes)).monospacedDigit().fixedSize()
+                            Button(L("Показать в Finder", "Show in Finder"), systemImage: "magnifyingglass") {
+                                NSWorkspace.shared.activateFileViewerSelecting([app.url])
+                            }.labelStyle(.iconOnly).buttonStyle(.borderless)
+                            if app.protected {
+                                Label(L("Защищено", "Protected"), systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).frame(width: 104)
+                            } else {
+                                Button(L("Удалить…", "Remove…")) { apps.review(app) }.buttonStyle(.bordered)
+                                    .disabled(apps.status != nil || apps.removing).frame(width: 104)
+                            }
+                        }.padding(.vertical, 5).help(app.id)
+                    }.listStyle(.inset).scrollContentBackground(.hidden)
+                }
+            }.scanContentArea()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear { if !apps.didScan && apps.status == nil { apps.scan() } }
         .sheet(isPresented: Binding(get: { apps.plan != nil && !apps.minimized },
                                     set: { if !$0 && !apps.minimized { apps.dismissReview() } })) {

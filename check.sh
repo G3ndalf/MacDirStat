@@ -35,4 +35,11 @@ for file in Tests/*Checks.swift; do
     failed=1
   fi
 done
+echo "Running LayoutChecks (English)"
+if "$work/check" LayoutChecks -interfaceLanguage en -excludeCloud NO; then
+  echo "PASS LayoutChecks (English)"
+else
+  echo "FAIL LayoutChecks (English)" >&2
+  failed=1
+fi
 exit "$failed"

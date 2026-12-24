@@ -2,6 +2,11 @@ import SwiftUI
 import AppKit
 
 extension View {
+    // Let progress, empty states and lists use exactly the same remaining space.
+    func scanContentArea() -> some View {
+        frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+    }
+
     @ViewBuilder func frostedPanel(_ radius: CGFloat = 20) -> some View {
         if #available(macOS 26, *) {
             self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius))
@@ -77,6 +82,7 @@ struct Dashboard: View {
             .navigationSplitViewColumnWidth(min: 186, ideal: 214, max: 250)
         } detail: {
             detail
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .toolbar {
                     Button(L("Выбрать папку", "Choose folder"), systemImage: "folder.badge.plus") { model.choose() }
                         .help(L("Выбрать папку  ⌘O", "Choose folder  ⌘O"))

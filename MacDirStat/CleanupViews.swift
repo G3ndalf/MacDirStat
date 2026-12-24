@@ -18,7 +18,7 @@ struct DuplicatesView: View {
     }
 }
 
-private enum CleanupMode: Sendable {
+enum CleanupMode: Sendable {
     case smart, developer, duplicates
 
     var title: String {
@@ -52,7 +52,7 @@ private enum CleanupMode: Sendable {
     }
 }
 
-private struct CleanupReview: Identifiable, Sendable {
+struct CleanupReview: Identifiable, Sendable {
     let id = UUID()
     let urls: [URL]
     let report: CleanupReport
@@ -62,7 +62,7 @@ private struct CleanupReview: Identifiable, Sendable {
 }
 
 @MainActor
-private final class CleanupSession: ObservableObject {
+final class CleanupSession: ObservableObject {
     @Published var root = FileManager.default.homeDirectoryForCurrentUser
     @Published var minimum: Int64 = 1_000_000
     @Published var report: CleanupReport?
@@ -157,21 +157,34 @@ private final class CleanupSession: ObservableObject {
     }
 }
 
-private struct CleanupPane: View {
+@MainActor
+struct CleanupPane: View {
     @ObservedObject var model: Model
     let mode: CleanupMode
-    @StateObject private var session = CleanupSession()
+    @StateObject private var session: CleanupSession
     @StateObject private var preview = FilePreview()
 
+    init(model: Model, mode: CleanupMode, session: CleanupSession? = nil) {
+        self.model = model
+        self.mode = mode
+        _session = StateObject(wrappedValue: session ?? CleanupSession())
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-            header.padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 16)
-            if let report = session.report {
-                reportBody(report)
-            } else {
-                empty
-            }
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 16)
+            // Only the area below the controls changes between scan states.
+            ZStack {
+                if let report = session.report {
+                    reportBody(report)
+                } else {
+                    empty
+                }
+            }.scanContentArea()
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onDisappear { session.stop() }
         .modifier(FilePreviewPanel(preview: preview))
         .sheet(item: $session.review) { review in
@@ -189,18 +202,25 @@ private struct CleanupPane: View {
     }
 
     private var header: some View {
-        VStack(alignment:.leading, spacing:12) {
+        let running = session.status != nil
+        let rescan = session.report != nil
+        let title = running ? L("Остановить", "Stop") : rescan ? L("Повторить", "Rescan") : L("Сканировать", "Scan")
+        let symbol = running ? "stop.fill" : rescan ? "arrow.clockwise" : "magnifyingglass"
+        return VStack(alignment:.leading, spacing:12) {
             HStack(spacing:14) {
                 Text(mode.title).font(.largeTitle.bold())
+                    #if MACDIRSTAT_CHECKS
+                    .background(LayoutProbe(name: "title"))
+                    #endif
                 Spacer()
-                if session.status == nil {
-                    Button(action: { session.run(mode) }) {
-                        Label(session.report == nil ? L("Сканировать", "Scan") : L("Повторить", "Rescan"),
-                              systemImage: session.report == nil ? "magnifyingglass" : "arrow.clockwise")
-                    }.primaryAction().controlSize(.large)
-                } else {
-                    Button(L("Остановить", "Stop")) { session.stop() }
-                }
+                Button {
+                    if running { session.stop() } else { session.run(mode) }
+                } label: {
+                    Label(title, systemImage: symbol).lineLimit(1).frame(width: 132, height: 20)
+                }.primaryAction().controlSize(.large)
+                #if MACDIRSTAT_CHECKS
+                .background(LayoutProbe(name: running ? "stop" : "scan"))
+                #endif
             }
             Text(mode.subtitle).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
             if mode != .smart {
@@ -208,6 +228,9 @@ private struct CleanupPane: View {
                     Button { session.choose() } label: {
                         Label(session.root.path, systemImage: "folder").lineLimit(1).truncationMode(.middle)
                     }.help(L("Выбрать папку", "Select folder")).buttonStyle(.link)
+                    #if MACDIRSTAT_CHECKS
+                    .background(LayoutProbe(name: "folder"))
+                    #endif
                     Spacer(minLength:0)
                     if mode == .duplicates {
                         Picker(L("Размер", "Size"), selection:$session.minimum) {
@@ -216,6 +239,9 @@ private struct CleanupPane: View {
                             Text("≥ " + sizeText(10_000_000)).tag(Int64(10_000_000))
                             Text("≥ " + sizeText(100_000_000)).tag(Int64(100_000_000))
                         }.frame(width:188).onChange(of:session.minimum) { _,_ in session.reset() }
+                        #if MACDIRSTAT_CHECKS
+                        .background(LayoutProbe(name: "minimum"))
+                        #endif
                     }
                 }.disabled(session.status != nil)
             }
@@ -269,15 +295,17 @@ private struct CleanupPane: View {
                 TextField(L("Путь или имя", "Path or name"), text:$session.query)
                     .textFieldStyle(.roundedBorder).frame(maxWidth:200)
             }.padding(14).frostedPanel(16).padding(.horizontal,24)
-            if visible.isEmpty {
-                ContentUnavailableView(L("Ничего не найдено", "No matches"), systemImage:"magnifyingglass")
-            } else {
-                List(visible) { group in
-                    CleanupGroupRow(group:group, session:session, preview:preview)
-                }.listStyle(.inset).scrollContentBackground(.hidden).padding(.horizontal,12)
-            }
+            ZStack {
+                if visible.isEmpty {
+                    ContentUnavailableView(L("Ничего не найдено", "No matches"), systemImage:"magnifyingglass")
+                } else {
+                    List(visible) { group in
+                        CleanupGroupRow(group:group, session:session, preview:preview)
+                    }.listStyle(.inset).scrollContentBackground(.hidden).padding(.horizontal,12)
+                }
+            }.scanContentArea()
             Divider()
-            footer
+            footer.fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -292,11 +320,13 @@ private struct CleanupPane: View {
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
             }
             Spacer(minLength:0)
-            if !session.selected.isEmpty {
-                Button(L("Снять выбор", "Clear")) { session.selected.removeAll() }
-            }
+            Button(L("Снять выбор", "Clear")) { session.selected.removeAll() }
+                .disabled(session.selected.isEmpty)
             Button(L("Проверить…", "Review…")) { session.beginReview(mode) }
                 .primaryAction().disabled(session.selected.isEmpty)
+                #if MACDIRSTAT_CHECKS
+                .background(LayoutProbe(name: "review"))
+                #endif
         }.padding(.horizontal,24).padding(.vertical,14)
     }
 }
