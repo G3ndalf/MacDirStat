@@ -60,8 +60,11 @@ final class ScanArchive: Sendable {
         let length = Int(data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
         guard length <= 4_194_304, let block = try handle.read(upToCount: length), block.count == length else { throw invalid }
         let info = try JSONDecoder().decode(MapInfo.self, from: block)
-        guard info.path.hasPrefix("/"), info.key.uuidString == file.deletingPathExtension().lastPathComponent,
-              info.count >= 0, info.bytes >= 0 else { throw invalid }
+        guard info.path.hasPrefix("/"), !info.path.utf8.contains(0),
+              !info.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
+              info.key.uuidString == file.deletingPathExtension().lastPathComponent,
+              info.count >= 0, info.bytes >= 0, info.skipped >= 0,
+              abs(info.time.timeIntervalSince1970) <= Double(Int64.max) else { throw invalid }
         return (info, length + 12, version == magic)
     }
 
@@ -138,6 +141,9 @@ final class ScanArchive: Sendable {
         return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> ScanResult in
             var offset = start
             var remainingBytes = stored.bytes
+            var remainingFiles = stored.count
+            var largestBytes = stored.bytes
+            let prefix = stored.path == "/" ? "/" : stored.path + "/"
             func number<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
                 let width = MemoryLayout<T>.size
                 guard offset <= raw.count - width else { throw invalid }
@@ -156,18 +162,26 @@ final class ScanArchive: Sendable {
                 var identity: DiskIdentity?
                 if metadata {
                     let seconds = Double(bitPattern: try number(UInt64.self))
-                    if seconds.isFinite { modified = Date(timeIntervalSince1970: seconds) }
                     let device = try number(Int32.self)
                     let inode = try number(UInt64.self)
-                    if inode != 0 { identity = DiskIdentity(device: device, inode: inode) }
+                    if seconds.isNaN {
+                        // Missing metadata is encoded as one sentinel, including when
+                        // a legacy scan is saved again after a confirmed removal.
+                        guard device == 0, inode == 0 else { throw invalid }
+                    } else {
+                        guard abs(seconds) <= Double(Int64.max) else { throw invalid }
+                        modified = Date(timeIntervalSince1970: seconds)
+                        if inode != 0 { identity = DiskIdentity(device: device, inode: inode) }
+                    }
                 }
                 if top {
-                    guard value >= 0, name.hasPrefix("/"), !name.split(separator: "/").contains(".."),
-                          stored.path == "/" || name.hasPrefix(stored.path + "/") else { throw invalid }
+                    guard value > 0, value <= largestBytes, name.hasPrefix(prefix) else { throw invalid }
+                    largestBytes -= value
                     return Entry(file: name, bytes: value, modified: modified, diskIdentity: identity)
                 }
                 if value >= 0 {
-                    guard value <= remainingBytes else { throw invalid }
+                    guard remainingFiles > 0, value <= remainingBytes else { throw invalid }
+                    remainingFiles -= 1
                     remainingBytes -= value
                     return Entry(file: name, bytes: value, modified: modified, diskIdentity: identity)
                 }
@@ -179,9 +193,25 @@ final class ScanArchive: Sendable {
             }
             let root = try read(depth: 0)
             let n = try number(UInt32.self)
-            guard n <= 100, root.children != nil, root.count == stored.count, remainingBytes == 0 else { throw invalid }
+            guard n <= 100, Int(n) <= stored.count, root.children != nil,
+                  remainingFiles == 0, remainingBytes == 0 else { throw invalid }
+            // The serialized top list is a second copy, not a second source of
+            // truth. Validate against the stored tree without touching live files.
             var largest: [Entry] = []
-            for _ in 0..<n { largest.append(try read(depth: 0, top: true)) }
+            var paths = Set<String>()
+            for _ in 0..<n {
+                let item = try read(depth: 0, top: true)
+                guard paths.insert(item.name).inserted else { throw invalid }
+                var match = root
+                let path = item.name.dropFirst(prefix.count)
+                for part in path.split(separator: "/", omittingEmptySubsequences: false) {
+                    guard let next = match.children?.first(where: { $0.name == part }) else { throw invalid }
+                    match = next
+                }
+                guard match.children == nil, item.bytes == match.bytes, item.modified == match.modified,
+                      item.diskIdentity == match.diskIdentity else { throw invalid }
+                largest.append(item)
+            }
             guard offset == raw.count else { throw invalid }
             let progress = ScanProgress(files: root.count, bytes: root.bytes, skipped: stored.skipped, folder: stored.path)
             return ScanResult(root: root, progress: progress, issues: stored.breakdown, legacyIssues: stored.breakdown == nil ? stored.issues : [], largest: largest,

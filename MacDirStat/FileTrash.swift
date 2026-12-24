@@ -90,7 +90,7 @@ struct FileTrashPolicy: Sendable {
         ".trash", ".trashes", ".spotlight-v100", ".fseventsd", ".git", ".ssh", ".gnupg", ".aws"
     ]
 
-    private static func protectedComponent(_ name: String) -> Bool {
+    static func protectedComponent(_ name: String) -> Bool {
         protectedNames.contains(name.lowercased()) || bundles.contains((name as NSString).pathExtension.lowercased())
     }
 

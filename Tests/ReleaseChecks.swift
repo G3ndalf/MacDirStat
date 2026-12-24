@@ -3,6 +3,50 @@ import AppKit
 
 @main
 struct ReleaseChecks {
+    private static func checkDamagedMap(_ payload: Data, file: URL, archive: ScanArchive,
+                                        info: MapInfo, scan: ScanResult) async throws {
+        func reject(_ bytes: Data) async throws {
+            try bytes.write(to: file, options: .atomic)
+            do {
+                _ = try await archive.readSnapshot(info)
+                fatalError("Corrupt snapshot accepted")
+            } catch let error as CocoaError where error.code == .fileReadCorruptFile {}
+        }
+        func replacing<T: FixedWidthInteger>(_ offset: Int, with value: T) -> Data {
+            var bytes = payload
+            withUnsafeBytes(of: value.littleEndian) { block in
+                bytes.replaceSubrange(offset..<(offset + block.count), with: block)
+            }
+            return bytes
+        }
+        let length = Int(payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian })
+        let rootValue = 12 + length + 4 + scan.root.name.utf8.count
+        // MDSMAP02 stores 32 fixed bytes per entry plus the UTF-8 name.
+        precondition(scan.largest.count >= 2 && scan.largest[0].diskIdentity != nil)
+        let topStart = payload.count - scan.largest.reduce(0) { $0 + 32 + $1.name.utf8.count }
+        let topValue = topStart + 4 + scan.largest[0].name.utf8.count
+        try await reject(replacing(topValue, with: Int64.max))
+        try await reject(replacing(topValue + 8, with: Double(0).bitPattern))
+        try await reject(replacing(topValue + 20, with: UInt64.max))
+        try await reject(replacing(rootValue, with: Int64.min))
+        try await reject(replacing(rootValue + 8, with: Double.infinity.bitPattern))
+        try await reject(replacing(rootValue + 8, with: Double.nan.bitPattern))
+        for field in ["count", "bytes"] {
+            var header = try JSONSerialization.jsonObject(with: payload.subdata(in: 12..<(12+length))) as! [String:Any]
+            header[field] = 0
+            let block = try JSONSerialization.data(withJSONObject: header)
+            var damaged = Data(payload.prefix(8))
+            withUnsafeBytes(of: UInt32(block.count).littleEndian) { damaged.append(contentsOf: $0) }
+            damaged.append(block)
+            damaged.append(contentsOf: payload.dropFirst(12 + length))
+            try await reject(damaged)
+        }
+        try payload.write(to: file, options: .atomic)
+        let restored = try await archive.readSnapshot(info)
+        precondition(restored.root.count == scan.root.count && restored.root.bytes == scan.root.bytes)
+        print("PASS  reject corrupt archive counters, dates, identities and oversized largest-file entries")
+    }
+
     @MainActor static func main() async throws {
         let fm = FileManager.default
         let temp = fm.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("MacDirStatTests-\(UUID())",isDirectory:true)
@@ -78,6 +122,7 @@ struct ReleaseChecks {
         precondition(diff.delta == current.root.bytes - before.root.bytes)
         let file = maps.appendingPathComponent(third.maps[0].key.uuidString + ".mds")
         let payload = try Data(contentsOf: file)
+        try await checkDamagedMap(payload, file: file, archive: archive, info: third.maps[0], scan: current)
         // Simulate the original 1.4 header, which stored only the first 50 strings.
         let n = Int(payload.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self).littleEndian })
         var oldHeader = try JSONSerialization.jsonObject(with: payload.subdata(in: 12..<(12+n))) as! [String:Any]

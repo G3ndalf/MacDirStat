@@ -33,11 +33,42 @@ struct InstalledApp: Identifiable, Sendable {
 
 struct Companion: Identifiable, Sendable {
     let url: URL
-    let stamp: FileStamp
+    let stamp: FileTrashStamp
     let name: String
     let bytes: Int64
     let suggested: Bool
+    private let members: Set<TrashDescendant>
     var id: String { url.path }
+
+    // An app bundle may be admin-owned. Only companion files must be owned
+    // by the current user, local and unchanged since the review.
+    init(url: URL, name: String, suggested: Bool) throws {
+        self.url = url
+        self.name = name
+        self.suggested = suggested
+        let root = try FileTrashStamp(url)
+        let metadata = try url.resourceValues(forKeys: [.isUbiquitousItemKey, .volumeIsLocalKey, .isVolumeKey])
+        guard !FileTrashPolicy.cloudPath(url), !FileTrashPolicy.protectedCleanupMember(url),
+              metadata.volumeIsLocal == true, metadata.isVolume != true, metadata.isUbiquitousItem != true
+        else { throw FileActionError.protected }
+        stamp = root
+        if root.directory {
+            let folder = URL(fileURLWithPath: url.path, isDirectory: true)
+            let summary = try FileTrashPolicy.cleanupContents(folder, volume: root.identity.device)
+            bytes = summary.0
+            members = summary.1
+        } else {
+            bytes = root.allocated
+            members = []
+        }
+        guard try FileTrashStamp(url) == root else { throw FileActionError.changed }
+    }
+
+    func matchesReview() -> Bool {
+        guard (try? FileTrashStamp(url)) == stamp,
+              let current = try? Companion(url: url, name: name, suggested: suggested) else { return false }
+        return current.stamp == stamp && current.bytes == bytes && current.members == members
+    }
 }
 
 struct RemovalPlan: Sendable {
@@ -186,20 +217,13 @@ struct AppCatalog: Sendable {
             for (relative, name, suggested) in candidates(app) {
                 try Task.checkCancellation()
                 let url = library.appendingPathComponent(relative, isDirectory: false)
-                guard let stamp = FileStamp(url), under(url, library) else { continue }
-                var bytes: Int64 = 0
-                if stamp.directory {
-                    guard let result = try? DiskScanner().scan(url), result.progress.skipped == 0 else {
-                        notices.append(L("Нет полного доступа к ", "Can’t fully access ") + url.path)
-                        continue
-                    }
-                    bytes = result.root.bytes
-                } else {
-                    var st = stat()
-                    guard lstat(url.path, &st) == 0 else { continue }
-                    bytes = max(0, st.st_blocks * 512)
+                guard under(url, library), FileStamp(url) != nil else { continue }
+                do {
+                    items.append(try Companion(url: url, name: name, suggested: suggested))
+                } catch {
+                    try Task.checkCancellation()
+                    notices.append(L("Исключено из удаления из-за ошибки проверки: ", "Excluded after verification failed: ") + url.path)
                 }
-                items.append(Companion(url: url, stamp: stamp, name: name, bytes: bytes, suggested: suggested))
             }
         }
         // Exact display names alone cannot prove ownership (for example shared
@@ -232,8 +256,8 @@ struct AppCatalog: Sendable {
         try verify(app)
         let chosen = plan.items.filter { selected.contains($0.id) }
         let allowed = Set(candidates(app).map { library.appendingPathComponent($0.0, isDirectory: false).path })
-        guard chosen.count == selected.count,
-              chosen.allSatisfy({ allowed.contains($0.id) && under($0.url, library) && FileStamp($0.url) == $0.stamp })
+        guard chosen.count == selected.count, Set(chosen.map(\.id)) == selected,
+              chosen.allSatisfy({ allowed.contains($0.id) && under($0.url, library) })
         else { throw CatalogFailure(L("Список файлов изменился. Открой предварительный просмотр заново.", "The file list changed. Reopen the review.")) }
         if !chosen.isEmpty {
             let matches = try bundles().filter { $0.identifier.lowercased() == app.identifier.lowercased() }
@@ -241,7 +265,18 @@ struct AppCatalog: Sendable {
                 throw CatalogFailure(L("Обнаружена другая копия программы. Проверь связанные данные заново.", "Another copy of the app was found. Review the data again."))
             }
         }
-        // Check the current process list after the potentially slow duplicate check.
+        // Check only selected companions. The app-only path needs no access
+        // to user data and can still be used with a changing or locked cache.
+        for item in chosen {
+            try Task.checkCancellation()
+            guard await !stopRequested() else { throw RemovalIssue.cancelled }
+            guard item.matchesReview() else {
+                try Task.checkCancellation()
+                throw CatalogFailure(L("Данные изменились. Проверь выбор заново или удали только приложение.\n",
+                                       "Data changed. Review the selection again or remove only the app.\n") + item.id)
+            }
+        }
+        // Check the current process list after potentially slow folder checks.
         guard await !running() else { throw RemovalIssue.running }
         try Task.checkCancellation()
         await progress(.package)
@@ -256,15 +291,24 @@ struct AppCatalog: Sendable {
         guard !chosen.isEmpty else { return [] }
         // There may have been a long authorization dialog. Protect data if the
         // program was relaunched, reinstalled or replaced in the meantime.
-        guard await !stopRequested(), await !running(),
-              let remaining = try? bundles(),
-              !remaining.contains(where: { $0.identifier.lowercased() == app.identifier.lowercased() })
-        else { return chosen.map(\.id) }
         var leftovers: [String] = []
-        for item in chosen {
+        for (index, item) in chosen.enumerated() {
             await progress(.data(item.name))
-            guard await !stopRequested(), FileStamp(item.url) == item.stamp else { leftovers.append(item.id); continue }
-            do { try moveData(item.url) } catch { leftovers.append(item.id + " — " + error.localizedDescription) }
+            guard await !stopRequested(), !Task.isCancelled,
+                  let remaining = try? bundles(),
+                  !remaining.contains(where: { $0.identifier.lowercased() == app.identifier.lowercased() }),
+                  await !running() else { return leftovers + chosen[index...].map(\.id) }
+            guard item.matchesReview(), await !stopRequested(), await !running(),
+                  !Task.isCancelled, (try? FileTrashStamp(item.url)) == item.stamp
+            else { leftovers.append(item.id); continue }
+            do {
+                try moveData(item.url)
+                var dataInfo = stat()
+                guard lstat(item.id, &dataInfo) == -1, errno == ENOENT else {
+                    leftovers.append(item.id)
+                    continue
+                }
+            } catch { leftovers.append(item.id + " — " + error.localizedDescription) }
         }
         return leftovers
     }

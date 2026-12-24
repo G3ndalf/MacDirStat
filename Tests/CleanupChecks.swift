@@ -33,7 +33,20 @@ struct CleanupChecks {
         try fm.createSymbolicLink(at:root.appendingPathComponent("symlink"),withDestinationURL:original)
         let scan = CleanupDuplicates(root:root, minimum:1)
         let result = try scan.scan()
-        precondition(result.groups.count == 1)
+        if result.groups.count != 1 {
+            for path in [original, copy] {
+                let stamp = CleanupStamp.at(path)
+                print("Fixture", path.lastPathComponent, "canonical", CleanupStamp.canonical(path),
+                      "local", CleanupStamp.local(path), "size", stamp?.size ?? -1)
+            }
+            if let a = CleanupStamp.at(original), let b = CleanupStamp.at(copy) {
+                let first = CleanupItem(url: original, stamp: a, bytes: a.allocated, selectable: true)
+                let second = CleanupItem(url: copy, stamp: b, bytes: b.allocated, selectable: true)
+                do { print("Direct comparison", try CleanupDuplicates.equal(first, second)) }
+                catch { print("Direct comparison failed", error) }
+            }
+        }
+        precondition(result.groups.count == 1, "Expected one identical group, got \(result.groups.count), skipped \(result.skipped)")
         let group = result.groups[0]
         precondition(group.items.map(\.id) == [original.path,copy.path])
         precondition(result.keepers(for:[copy])[copy.path]?.id == original.path)

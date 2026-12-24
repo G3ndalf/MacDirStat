@@ -268,15 +268,31 @@ struct CleanupDuplicates {
             try Task.checkCancellation()
             examined += 1
             if examined % 512 == 0 { progress(L("Проверено путей", "Paths checked") + " · " + examined.formatted()) }
-            guard !["Library", "Mobile Documents", "CloudStorage", "Applications"].contains(file.lastPathComponent),
-                  let stamp = CleanupStamp.at(file), stamp.device == source.device,
-                  let flags = try? file.resourceValues(forKeys: keys),
-                  flags.isSymbolicLink != true, flags.isUbiquitousItem != true, flags.isPackage != true else {
-                files.skipDescendants()
+            // skipDescendants() must only be sent for directories. It can skip
+            // siblings when called after a rejected regular file or symlink.
+            var statRecord = stat()
+            guard lstat(file.path, &statRecord) == 0 else {
+                if file.hasDirectoryPath { files.skipDescendants() }
                 skipped += 1
                 continue
             }
-            guard !stamp.directory, stamp.size >= max(1,minimum), stamp.owner == geteuid() else { continue }
+            let directory = statRecord.st_mode & S_IFMT == S_IFDIR
+            guard let stamp = CleanupStamp(statRecord), stamp.device == source.device,
+                  let flags = try? file.resourceValues(forKeys: keys),
+                  flags.isSymbolicLink != true, flags.isUbiquitousItem != true else {
+                if directory { files.skipDescendants() }
+                skipped += 1
+                continue
+            }
+            if directory {
+                if ["Library", "Mobile Documents", "CloudStorage", "Applications"].contains(file.lastPathComponent)
+                    || flags.isPackage == true || FileTrashPolicy.protectedComponent(file.lastPathComponent) {
+                    files.skipDescendants()
+                    skipped += 1
+                }
+                continue
+            }
+            guard stamp.size >= max(1,minimum), stamp.owner == geteuid() else { continue }
             // Do not retain Foundation's prefetched metadata for every unique size.
             let pathOnly = URL(fileURLWithPath:file.path, isDirectory:false)
             let item = CleanupItem(url:pathOnly, stamp:stamp, bytes:stamp.allocated, selectable:true)
