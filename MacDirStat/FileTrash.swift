@@ -57,7 +57,16 @@ struct FileTrashItem: Identifiable, Sendable {
     let stamp: FileTrashStamp
     let bytes: Int64
     let expected: Entry?
+    let contents: Set<TrashDescendant>?
     var id: String { url.path }
+}
+
+// Compact metadata for generated trees such as node_modules. Even when the
+// root's date and total bytes stay unchanged, replacing a nested file matters.
+struct TrashDescendant: Hashable, Sendable {
+    let inode: ino_t
+    let changed: Int
+    let nanos: Int
 }
 
 struct FileTrashPolicy: Sendable {
@@ -77,6 +86,24 @@ struct FileTrashPolicy: Sendable {
         "app", "bundle", "framework", "appex", "kext", "plugin", "photoslibrary",
         "photolibrary", "sparsebundle", "backupbundle", "xpc", "systemextension"
     ]
+    private static let protectedNames: Set<String> = [
+        ".trash", ".trashes", ".spotlight-v100", ".fseventsd", ".git", ".ssh", ".gnupg", ".aws"
+    ]
+
+    private static func protectedComponent(_ name: String) -> Bool {
+        protectedNames.contains(name.lowercased()) || bundles.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    // Both enumerators visit ancestors before their children. Inspect names,
+    // never link destinations, so a node_modules/.bin link stays a link.
+    static func protectedCleanupMember(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        if protectedComponent(name) { return true }
+        switch name.lowercased() {
+        case "cloudstorage", "mobile documents": return cloudPath(url)
+        default: return false
+        }
+    }
 
     static func cloudPath(_ url: URL) -> Bool {
         let path = "/" + url.path.lowercased() + "/"
@@ -92,10 +119,7 @@ struct FileTrashPolicy: Sendable {
         let rest = Array(parts.dropFirst(local ? home.pathComponents.count : 3))
         guard let first = rest.first, let last = rest.last else { return false }
         let lower = first.lowercased()
-        guard !rest.contains(where: {
-            bundles.contains(($0 as NSString).pathExtension.lowercased()) ||
-            [".trash", ".trashes", ".spotlight-v100", ".fseventsd", ".git", ".ssh", ".gnupg", ".aws"].contains($0.lowercased())
-        }) else { return false }
+        guard !rest.contains(where: protectedComponent) else { return false }
 
         if mode == .cleanup {
             if local {
@@ -103,6 +127,7 @@ struct FileTrashPolicy: Sendable {
                 if [".npm/_cacache", ".cache/pip", ".cache/Homebrew", "Library/Caches/Google/Chrome",
                     "Library/Caches/BraveSoftware/Brave-Browser"].contains(key) { return true }
                 if rest.count == 3 && first == "Library" && ["Caches", "Logs"].contains(rest[1]) {
+                    if rest[1] == "Logs" && last == "DiagnosticReports" { return false }
                     return !last.hasPrefix(".") && (!last.lowercased().hasPrefix("com.apple.") ||
                         (rest[1] == "Caches" && last == "com.apple.Safari"))
                 }
@@ -119,6 +144,30 @@ struct FileTrashPolicy: Sendable {
         guard !protectedRoots.contains(lower), !lower.hasPrefix("."),
               !local || rest.count > 1 || !protectedHomes.contains(lower) else { return false }
         return true
+    }
+
+    static func cleanupContents(_ url: URL, volume: dev_t) throws -> (Int64, Set<TrashDescendant>) {
+        var failed = false
+        guard let tree = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil,
+                    options: [], errorHandler: { _, _ in failed = true; return false }) else {
+            throw FileActionError.protected
+        }
+        var bytes: Int64 = 0
+        var members = Set<TrashDescendant>()
+        for case let member as URL in tree {
+            try Task.checkCancellation()
+            var info = stat()
+            guard !Self.protectedCleanupMember(member), lstat(member.path, &info) == 0,
+                  info.st_dev == volume, info.st_uid == geteuid()
+            else { throw FileActionError.protected }
+            guard info.st_flags & 0x40000000 == 0 else { throw FileActionError.cloud }
+            // DirectoryEnumerator reports links without following them.
+            if info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1 { bytes += max(0, info.st_blocks * 512) }
+            members.insert(TrashDescendant(inode: info.st_ino, changed: Int(info.st_ctimespec.tv_sec),
+                                          nanos: Int(info.st_ctimespec.tv_nsec)))
+        }
+        if failed { throw FileActionError.protected }
+        return (bytes, members)
     }
 
     private func verifyLocation(_ url: URL, stamp: FileTrashStamp) throws {
@@ -167,16 +216,17 @@ struct FileTrashPolicy: Sendable {
         let stamp = try FileTrashStamp(url)
         try verifyLocation(url, stamp: stamp)
         let bytes: Int64
+        var contents: Set<TrashDescendant>?
         if mode == .map {
             guard let expected else { throw FileActionError.legacy }
             try verifyTree(url, expected: expected, volume: stamp.identity.device)
             bytes = expected.bytes
         } else if stamp.directory {
-            let result = try DiskScanner().scan(url)
-            guard result.progress.skipped == 0 else { throw FileActionError.protected }
-            bytes = result.root.bytes
+            let summary = try Self.cleanupContents(url, volume: stamp.identity.device)
+            bytes = summary.0
+            contents = summary.1
         } else { bytes = stamp.allocated }
-        return FileTrashItem(url: url, stamp: stamp, bytes: bytes, expected: expected)
+        return FileTrashItem(url: url, stamp: stamp, bytes: bytes, expected: expected, contents: contents)
     }
 
     func review(_ urls: [URL], expected: [String: Entry]) throws -> [FileTrashItem] {
@@ -205,7 +255,8 @@ struct FileTrashPolicy: Sendable {
                 current = item.url
                 try Task.checkCancellation()
                 let live = try inspect(item.url, expected: item.expected)
-                guard live.stamp == item.stamp, live.bytes == item.bytes else { throw FileActionError.changed }
+                guard live.stamp == item.stamp, live.bytes == item.bytes, live.contents == item.contents
+                else { throw FileActionError.changed }
                 try await validateItem?(item.url)
                 try Task.checkCancellation()
                 guard try FileTrashStamp(item.url) == item.stamp else { throw FileActionError.changed }

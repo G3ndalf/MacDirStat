@@ -103,5 +103,28 @@ struct CleanupChecks {
         precondition(devItems.allSatisfy { !$0.id.contains("/other/") })
         precondition(fm.fileExists(atPath:installer.path) && fm.fileExists(atPath:doc.path))
         print("PASS  cleanup age filters, Telegram and browser caches, leftover review, project markers, Docker and simulators protected")
+
+        let modules = home.appendingPathComponent("Code/web/node_modules", isDirectory:true)
+        let bin = modules.appendingPathComponent(".bin", isDirectory:true)
+        try fm.createDirectory(at:bin, withIntermediateDirectories:false)
+        let outside = try file("External/.ssh/id")
+        try fm.createSymbolicLink(at:bin.appendingPathComponent("tool"), withDestinationURL:outside.deletingLastPathComponent())
+        let cleaner = FileTrashPolicy(mode:.cleanup, home:home)
+        let inspected = try cleaner.inspect(modules)
+        precondition(inspected.contents?.count == 4) // sample, index.js, .bin and the link itself
+        let code = home.appendingPathComponent("Code", isDirectory:true)
+        let scanner = CleanupScanner(home:home, projectRoot:code, appRoots:[])
+        let safe = try scanner.scan()
+        precondition(safe.groups.flatMap(\.items).first { $0.id == modules.path }?.selectable == true)
+        for name in ["Saved.photoslibrary", ".git", ".ssh", "Library/Mobile Documents", "Library/CloudStorage"] {
+            let protected = try file("Code/web/node_modules/sample/" + name + "/data")
+            let report = try scanner.scan()
+            precondition(report.groups.flatMap(\.items).first { $0.id == modules.path }?.selectable == false)
+            do { _ = try cleaner.inspect(modules); fatalError("accepted protected descendant") }
+            catch FileActionError.protected {}
+            try fm.removeItem(at:protected.deletingLastPathComponent())
+        }
+        precondition(fm.fileExists(atPath:outside.path))
+        print("PASS  protected descendants block cleanup at scan and review, .bin links are never followed")
     }
 }

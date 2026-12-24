@@ -99,6 +99,7 @@ final class Model: ObservableObject {
     @Published var saveWarning: String?
     @Published var section: WorkspaceSection = .overview
     private var changes = Set<URL>()
+    private var rejectedSnapshots = Set<UUID>()
 
     // Remember paths, not whole trees, once a snapshot is evicted from memory.
     private struct Position: Equatable {
@@ -142,7 +143,22 @@ final class Model: ObservableObject {
         archive?.save(info, result: snapshot.result, pruning: old) { [weak self] failure in
             guard let failure else { return }
             Task { @MainActor in
-                self?.saveWarning = L("Не удалось сохранить карту. ", "Could not save the map. ") + failure
+                guard let self else { return }
+                self.rejectedSnapshots.insert(info.key)
+                // The archive prunes older files only after a successful write.
+                // Match that guarantee in memory, even with a cloud pass in flight.
+                if self.maps.contains(where: { $0.key == info.key }) {
+                    self.recent.removeAll { $0.id == info.id }
+                }
+                self.snapshots.removeAll { $0.key == info.key }
+                let existing = Set(self.snapshots.map(\.key))
+                for prior in old where !existing.contains(prior.key) && !self.rejectedSnapshots.contains(prior.key) {
+                    self.snapshots.append(prior)
+                }
+                self.snapshots.sort { $0.time > $1.time }
+                self.maps = Self.current(self.snapshots)
+                self.saveWarning = L("Не удалось сохранить карту. В истории остались предыдущие снимки. ",
+                                     "Couldn’t save the map. History still shows your previous snapshots. ") + failure
             }
         }
     }
@@ -213,10 +229,18 @@ final class Model: ObservableObject {
         }
         snapshots.removeAll { $0.key == info.key }
         maps = Self.current(snapshots)
+        rejectedSnapshots.insert(info.key)
         archive?.remove(info) { [weak self] failure in
             guard let failure else { return }
             Task { @MainActor in
-                self?.saveWarning = L("Не удалось удалить снимок. ", "Could not remove the snapshot. ") + failure
+                guard let self else { return }
+                self.rejectedSnapshots.remove(info.key)
+                if !self.snapshots.contains(where: { $0.key == info.key }) {
+                    self.snapshots.append(info)
+                    self.snapshots.sort { $0.time > $1.time }
+                    self.maps = Self.current(self.snapshots)
+                }
+                self.saveWarning = L("Не удалось удалить снимок. ", "Could not remove the snapshot. ") + failure
             }
         }
     }
@@ -392,11 +416,13 @@ final class Model: ObservableObject {
     func openOrScan(_ input: URL) {
         let url = input.standardizedFileURL.resolvingSymlinksInPath()
         if let saved = recent.first(where: { $0.id == url.path }) {
+            let showLargest = homeVisible && section == .largest
             resume(saved)
+            if showLargest { largest(true) }
             return
         }
         if let saved = maps.first(where: { $0.id == url.path }) {
-            openMap(saved)
+            openMap(saved, showLargest: homeVisible && section == .largest)
             return
         }
         // A selected subfolder can already be present in a larger scan.
@@ -430,6 +456,7 @@ final class Model: ObservableObject {
         let url = input.standardizedFileURL.resolvingSymlinksInPath()
         source = url
         let token = request
+        let showLargest = homeVisible && section == .largest
         progress = ScanProgress(folder: url.path)
         let update: @Sendable (ScanProgress) -> Void = { [weak self] value in
             Task { @MainActor in
@@ -443,6 +470,7 @@ final class Model: ObservableObject {
                 guard let self, self.request == token, self.progress != nil else { return }
                 let saved = self.record(partial, url: url)
                 self.display(saved)
+                if showLargest { self.largest(true) }
                 if let wanted = self.positions[url.path], let displayed = self.position {
                     self.previewOrigin = (wanted, displayed)
                 }
@@ -464,6 +492,7 @@ final class Model: ObservableObject {
                     clearView()
                 } else {
                     display(saved)
+                    if showLargest && !previewVisible { largest(true) }
                     homeVisible = false
                 }
             } catch {

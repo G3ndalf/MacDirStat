@@ -436,7 +436,8 @@ struct CleanupScanner {
                 for case let member as URL in tree {
                     try tick(url)
                     var info = stat()
-                    guard lstat(member.path, &info) == 0, info.st_dev == initial.device,
+                    guard reviewOnly || !FileTrashPolicy.protectedCleanupMember(member),
+                          lstat(member.path, &info) == 0, info.st_dev == initial.device,
                           info.st_flags & 0x40000000 == 0 else {
                         tree.skipDescendants()
                         complete = false

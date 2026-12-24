@@ -134,5 +134,18 @@ struct FileChecks {
             })
         precondition(result.moved == [file] && result.failure != nil)
         precondition(fm.fileExists(atPath: other.path) && !fm.fileExists(atPath: file.path))
+
+        let cache = home.appendingPathComponent("Library/Caches/Example", isDirectory: true)
+        let nested = cache.appendingPathComponent("nested", isDirectory: true)
+        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+        let cached = nested.appendingPathComponent("data")
+        try Data([1]).write(to: cached)
+        let cleaner = FileTrashPolicy(mode: .cleanup, home: home)
+        let prepared = try cleaner.inspect(cache)
+        try fm.moveItem(at: cached, to: root.appendingPathComponent("old"))
+        try Data([2]).write(to: cached)
+        let refused = await cleaner.move([prepared], validate: nil, validateItem: nil,
+            progress: { _ in }, recycle: { _ in preconditionFailure("Replaced cache file ignored") })
+        precondition(refused.moved.isEmpty && refused.failure != nil)
     }
 }

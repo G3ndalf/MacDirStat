@@ -12,13 +12,22 @@ concurrency:
   cancel-in-progress: true
 jobs:
   verify:
-    runs-on: macos-26
+    # Exercise both native Liquid Glass and pre-26 deployment support.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: xcodebuild -version
+      - name: Choose an SDK with Liquid Glass support
+        run: |
+          set -euo pipefail
+          if [[ "$(xcodebuild -version | awk 'NR==1 {print int($2)}')" -lt 26 ]]; then
+            export DEVELOPER_DIR="/Applications/Xcode_26.3.app/Contents/Developer"
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          plutil -lint MacDirStat/Info.plist MacDirStat/*.lproj/InfoPlist.strings MacDirStat.xcodeproj/project.pbxproj
       - name: Run scanner, safety and UI model checks
         run: bash check.sh
       - name: Build universal installer
@@ -31,6 +40,7 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$mount" dist/*.dmg
           trap 'hdiutil detach "$mount"' EXIT
           test "$(readlink "$mount/Applications")" = /Applications
+          test -f "$mount/First Launch.txt"
           ditto "$mount/MacDirStat.app" "$RUNNER_TEMP/Installed.app"
           codesign --verify --strict --all-architectures "$RUNNER_TEMP/Installed.app"
       - uses: actions/upload-artifact@v4
