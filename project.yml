@@ -1,0 +1,34 @@
+name: MacDirStat
+options:
+  deploymentTarget:
+    macOS: '14.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    DEVELOPMENT_LANGUAGE: ru
+    CODE_SIGN_IDENTITY: '-'
+    CODE_SIGN_STYLE: Manual
+    ENABLE_APP_SANDBOX: NO
+    MARKETING_VERSION: 1.5
+    CURRENT_PROJECT_VERSION: 7
+targets:
+  MacDirStat:
+    type: application
+    platform: macOS
+    sources: [MacDirStat]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.macdirstat.MacDirStat
+    info:
+      path: MacDirStat/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: ru
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleIconFile: MacDirStat
+        LSApplicationCategoryType: public.app-category.utilities
+        NSDesktopFolderUsageDescription: Для подсчёта размеров файлов на рабочем столе.
+        NSDocumentsFolderUsageDescription: Для подсчёта размеров файлов в Документах.
+        NSDownloadsFolderUsageDescription: Для подсчёта размеров файлов в Загрузках.
+        NSRemovableVolumesUsageDescription: Для анализа выбранного внешнего диска.
+        NSNetworkVolumesUsageDescription: Для анализа выбранного сетевого диска.
